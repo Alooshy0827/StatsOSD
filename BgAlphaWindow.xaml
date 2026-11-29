@@ -15,7 +15,8 @@
                        Foreground="#FF4D9FFF" FontWeight="Bold" VerticalAlignment="Center" />
             <TextBlock Text="背景不透明度" VerticalAlignment="Center" />
         </DockPanel>
-        <Slider x:Name="Slider" Minimum="0" Maximum="100" TickFrequency="5"
+        <Slider x:Name="Slider" Minimum="0" Maximum="100" TickFrequency="5" SmallChange="1" LargeChange="10"
+                AutomationProperties.Name="背景不透明度"
                 IsSnapToTickEnabled="False" Margin="0,10,0,0" ValueChanged="OnValueChanged" />
         <TextBlock TextWrapping="Wrap" Foreground="#FF8A8A9A" FontSize="11" Margin="0,10,0,0"
                    Text="拖动滑杆可同时调整桌面 OSD 和任务栏面板的底色。0% 只显示文字，100% 为纯色背景。按 Esc 关闭。" />

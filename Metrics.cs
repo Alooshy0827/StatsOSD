@@ -101,10 +101,12 @@ namespace StatsOSD
         /// <summary>"已用/总量" 形式（如 19.7/32.0）</summary>
         private static string MemUsedTotal(Sample s)
         {
-            if (!s.MemUsedGb.HasValue) return "--";
-            if (!s.MemTotalGb.HasValue) return s.MemUsedGb.Value.ToString("0.#");
-            return s.MemUsedGb.Value.ToString("0.#") + "/" + s.MemTotalGb.Value.ToString("0.#");
+            if (s.MemUsedGb is not double used || !double.IsFinite(used)) return "--";
+            if (s.MemTotalGb is not double total || !double.IsFinite(total)) return used.ToString("0.#");
+            return $"{used:0.#}/{total:0.#}";
         }
+
+        internal static string TaskbarLabel(string group) => group.ToUpperInvariant();
 
         public static MetricDef ById(string id)
         {
@@ -134,7 +136,7 @@ namespace StatsOSD
         /// <summary>格式化数值（含小数位），无数据返回 "--"</summary>
         public static string Format(MetricDef def, double? value)
         {
-            if (!value.HasValue) return "--";
+            if (!value.HasValue || !double.IsFinite(value.Value)) return "--";
             return value.Value.ToString(def.Decimals == 0 ? "0" : "0.#");
         }
     }

@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 namespace StatsOSD
@@ -32,11 +34,31 @@ namespace StatsOSD
                     using (RegistryKey k = baseKey.OpenSubKey(sub))
                     {
                         string p = k?.GetValue(ExeValueName) as string;
-                        if (p != null && string.Equals(p, exe, StringComparison.OrdinalIgnoreCase)) yield return sub;
+                        if (MatchesExecutable(p, exe)) yield return sub;
                     }
                 }
             }
         }
+
+        // Explorer can store a known-folder ID in place of the path, e.g. {ProgramFiles}\StatsOSD\StatsOSD.exe.
+        private static bool MatchesExecutable(string stored, string exe)
+        {
+            if (string.IsNullOrEmpty(stored) || string.IsNullOrEmpty(exe)) return false;
+            if (string.Equals(stored, exe, StringComparison.OrdinalIgnoreCase)) return true;
+            int separator = stored.IndexOf('\\');
+            if (separator != 38 || !Guid.TryParseExact(stored.AsSpan(0, separator), "B", out Guid folder)) return false;
+            int hr = SHGetKnownFolderPath(ref folder, 0, IntPtr.Zero, out IntPtr path);
+            try
+            {
+                if (hr != 0 || path == IntPtr.Zero) return false;
+                string resolved = Path.Join(Marshal.PtrToStringUni(path), stored.Substring(separator + 1));
+                return string.Equals(resolved, exe, StringComparison.OrdinalIgnoreCase);
+            }
+            finally { Marshal.FreeCoTaskMem(path); }
+        }
+
+        [DllImport("shell32.dll", ExactSpelling = true)]
+        private static extern int SHGetKnownFolderPath(ref Guid folder, uint flags, IntPtr token, out IntPtr path);
 
         /// <summary>true=常显，false=溢出；没有记录、记录不一致或无法读取时返回 null。</summary>
         public static bool? IsPromoted()

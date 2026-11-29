@@ -1,10 +1,11 @@
 using System;
-using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading.Tasks;
+using System.Security;
+using System.Security.Principal;
 using System.Xml.Linq;
 using Microsoft.Win32;
 
@@ -30,7 +31,7 @@ namespace StatsOSD
             catch (Exception ex) { error = "读取登录启动项失败：" + ex.Message; }
             try
             {
-                if (ReadTaskEnabled() == true) { error = null; return true; }
+                if (ReadTasks().Exists(task => task.Enabled)) { error = null; return true; }
             }
             catch (Exception ex) { error = "读取计划任务失败：" + ex.GetBaseException().Message; }
             if (error == null) return false;
@@ -66,9 +67,9 @@ namespace StatsOSD
             {
                 bool hasRun = ReadRunValue() != null;
                 if (hasRun && !RemoveRunValue()) { how = "未能移除旧版登录启动项"; return false; }
-                bool hasTask = ReadTaskEnabled().HasValue;
-                if (hasTask && !DeleteTask(out string detail)) { how = "删除计划任务失败：" + detail; return false; }
-                how = hasRun || hasTask ? "已移除自启项" : "自启项已关闭";
+                var tasks = ReadTasks();
+                foreach (var task in tasks) WithTaskFolder(folder => Call(folder, "DeleteTask", task.Name, 0));
+                how = hasRun || tasks.Count > 0 ? "已移除自启项" : "自启项已关闭";
                 return true;
             }
             catch (Exception ex)
@@ -94,11 +95,16 @@ namespace StatsOSD
                     return;
                 }
 
-                if (App.IsAdmin() && RunSchtasks(out string xml, "/Query", "/TN", TaskName, "/XML") == 0
-                    && !TaskPointsTo(xml, exe))
+                if (!App.IsAdmin()) return;
+                foreach (var task in ReadTasks())
                 {
-                    App.Log("autostart: 计划任务路径已过期，正在重建 -> " + exe);
-                    Enable(out _);
+                    if (!task.Enabled) continue;
+                    string updated = UpdateTaskXml(task.Xml, exe);
+                    if (updated != null)
+                    {
+                        RegisterTask(task.Name, updated, updateOnly: true);
+                        App.Log("autostart: 已更新登录计划任务");
+                    }
                 }
             }
             catch (Exception ex) { App.Log("autostart sync error: " + ex.Message); }
@@ -135,22 +141,56 @@ namespace StatsOSD
 
         // ---------- 计划任务 ----------
 
-        // null means the task does not exist. Query failures must reach the caller.
-        private static bool? ReadTaskEnabled()
+        private readonly record struct StartupTask(string Name, bool Enabled, string Xml);
+
+        private static List<StartupTask> ReadTasks()
         {
-            object service = null, folder = null, task = null;
+            using var identity = WindowsIdentity.GetCurrent();
+            return WithTaskFolder(folder =>
+            {
+                var result = new List<StartupTask>(2);
+                // Older versions used one machine-wide name. Only adopt it for its own account.
+                foreach (string name in new[] { UserTaskName(identity), TaskName })
+                {
+                    object task;
+                    try { task = Call(folder, "GetTask", name); }
+                    catch (Exception ex) when (ex.GetBaseException().HResult == unchecked((int)0x80070002)) { continue; }
+                    try
+                    {
+                        string xml = (string)task.GetType().InvokeMember("Xml", BindingFlags.GetProperty, null, task, null);
+                        if (!BelongsToUser(xml, identity)) continue;
+                        bool enabled = (bool)task.GetType().InvokeMember("Enabled", BindingFlags.GetProperty, null, task, null);
+                        result.Add(new StartupTask(name, enabled, xml));
+                    }
+                    finally { Marshal.ReleaseComObject(task); }
+                }
+                return result;
+            });
+        }
+
+        private static string UserTaskName(WindowsIdentity identity) => TaskName + "-" + identity.User.Value;
+
+        private static bool BelongsToUser(string xml, WindowsIdentity identity)
+        {
+            var task = XDocument.Parse(xml).Root;
+            XNamespace ns = task.Name.Namespace;
+            string principal = (string)task.Element(ns + "Principals")?.Element(ns + "Principal")?.Element(ns + "UserId");
+            return string.Equals(principal, identity.User.Value, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(principal, identity.Name, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static T WithTaskFolder<T>(Func<object, T> action)
+        {
+            object service = null, folder = null;
             try
             {
                 service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", throwOnError: true));
                 Call(service, "Connect");
                 folder = Call(service, "GetFolder", "\\");
-                try { task = Call(folder, "GetTask", TaskName); }
-                catch (Exception ex) when (ex.GetBaseException().HResult == unchecked((int)0x80070002)) { return null; }
-                return (bool)task.GetType().InvokeMember("Enabled", BindingFlags.GetProperty, null, task, null);
+                return action(folder);
             }
             finally
             {
-                if (task != null) Marshal.ReleaseComObject(task);
                 if (folder != null) Marshal.ReleaseComObject(folder);
                 if (service != null) Marshal.ReleaseComObject(service);
             }
@@ -159,73 +199,77 @@ namespace StatsOSD
         private static object Call(object target, string method, params object[] args) =>
             target.GetType().InvokeMember(method, BindingFlags.InvokeMethod, null, target, args);
 
-        private static bool TaskPointsTo(string xml, string exe)
+        private static string UpdateTaskXml(string xml, string exe)
         {
             var task = XDocument.Parse(xml).Root;
             XNamespace ns = task.Name.Namespace;
-            string command = (string)task.Element(ns + "Actions")?.Element(ns + "Exec")?.Element(ns + "Command");
-            return string.Equals(command?.Trim().Trim('"'), exe, StringComparison.OrdinalIgnoreCase);
+            var trigger = task.Element(ns + "Triggers")?.Element(ns + "LogonTrigger");
+            var action = task.Element(ns + "Actions")?.Element(ns + "Exec");
+            var command = action?.Element(ns + "Command");
+            string logon = (string)task.Element(ns + "Principals")?.Element(ns + "Principal")?.Element(ns + "LogonType");
+            if (trigger == null || trigger.Parent.Elements().Count() != 1 || command == null || action.Parent.Elements().Count() != 1
+                || (logon != null && logon != "InteractiveToken")) return null;
+            string previous = command.Value.Trim().Trim('"');
+            if (!string.Equals(Path.GetFileName(previous), Path.GetFileName(exe), StringComparison.OrdinalIgnoreCase)) return null;
+            bool moved = !string.Equals(previous, exe, StringComparison.OrdinalIgnoreCase);
+            if (moved) command.Value = exe;
+
+            // Upgrade the original schtasks defaults together, preserving customized task settings.
+            var settings = task.Element(ns + "Settings");
+            bool legacy = (bool?)settings?.Element(ns + "DisallowStartIfOnBatteries") == true
+                && (bool?)settings.Element(ns + "StopIfGoingOnBatteries") == true
+                && (TimeSpan?)settings.Element(ns + "ExecutionTimeLimit") == TimeSpan.FromDays(3);
+            if (legacy)
+            {
+                settings.SetElementValue(ns + "DisallowStartIfOnBatteries", false);
+                settings.SetElementValue(ns + "StopIfGoingOnBatteries", false);
+                settings.SetElementValue(ns + "ExecutionTimeLimit", "PT0S");
+            }
+            return moved || legacy ? task.ToString() : null;
         }
 
         private static bool CreateTask(string exe, out string detail)
         {
-            int code = RunSchtasks(out detail,
-                "/Create", "/TN", TaskName,
-                "/TR", "\"" + exe + "\"",
-                "/SC", "ONLOGON",
-                "/RL", "HIGHEST",
-                "/F");
-            if (code == 0) App.Log("autostart: 计划任务已创建 -> " + exe);
-            else App.Log("autostart: 创建计划任务失败，退出码 " + code);
-            return code == 0;
-        }
-
-        private static bool DeleteTask(out string detail)
-        {
-            int code = RunSchtasks(out detail, "/Delete", "/TN", TaskName, "/F");
-            if (code == 0) App.Log("autostart: 计划任务已删除");
-            return code == 0;
-        }
-
-        private static int RunSchtasks(out string output, params string[] args)
-        {
-            output = null;
             try
             {
-                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"))
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = Encoding.UTF8
-                };
-                foreach (string a in args) psi.ArgumentList.Add(a);
-                using Process p = Process.Start(psi);
-                if (p == null) { output = "未能启动任务计划程序"; return -1; }
-                var stdout = p.StandardOutput.ReadToEndAsync();
-                var stderr = p.StandardError.ReadToEndAsync();
-                try
-                {
-                    Task.WhenAll(stdout, stderr, p.WaitForExitAsync()).WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
-                }
-                catch (TimeoutException)
-                {
-                    if (!p.HasExited) p.Kill();
-                    App.Log("autostart: schtasks 超时");
-                    output = "任务计划程序响应超时";
-                    return -1;
-                }
-                output = p.ExitCode == 0 ? stdout.Result : stderr.Result.Trim();
-                if (p.ExitCode != 0 && string.IsNullOrWhiteSpace(output)) output = "系统退出码 " + p.ExitCode;
-                return p.ExitCode;
+                using var user = WindowsIdentity.GetCurrent();
+                var existing = ReadTasks();
+                string name = existing.Count > 0 ? existing[0].Name : UserTaskName(user);
+                RegisterTask(name, LoginTaskXml(exe, user.User.Value), updateOnly: existing.Count > 0);
+                App.Log("autostart: 计划任务已创建 -> " + exe);
+                detail = null;
+                return true;
             }
             catch (Exception ex)
             {
-                App.Log("autostart: schtasks 调用失败 " + ex.Message);
-                output = ex.Message;
-                return -1;
+                detail = ex.GetBaseException().Message;
+                App.Log("autostart: 创建计划任务失败 " + detail);
+                return false;
             }
+        }
+
+        private static string LoginTaskXml(string exe, string sid) => $"""
+            <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <Triggers><LogonTrigger><UserId>{sid}</UserId></LogonTrigger></Triggers>
+              <Principals><Principal id="User"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+              <Settings>
+                <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+                <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+              </Settings>
+              <Actions Context="User"><Exec><Command>{SecurityElement.Escape(exe)}</Command></Exec></Actions>
+            </Task>
+            """;
+
+        private static void RegisterTask(string name, string xml, bool updateOnly)
+        {
+            const int taskCreate = 2, taskUpdate = 4, interactiveToken = 3;
+            WithTaskFolder(folder =>
+            {
+                object registered = Call(folder, "RegisterTask", name, xml, updateOnly ? taskUpdate : taskCreate,
+                    null, null, interactiveToken, null);
+                return Marshal.ReleaseComObject(registered);
+            });
         }
     }
 }

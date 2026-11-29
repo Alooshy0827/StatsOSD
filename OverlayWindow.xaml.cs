@@ -1,10 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -24,6 +24,7 @@ namespace StatsOSD
         private const int HWND_TOPMOST = -1;
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
         private const uint SWP_NOACTIVATE = 0x0010;
 
         private DispatcherTimer _topmostTimer;
@@ -37,7 +38,6 @@ namespace StatsOSD
         private static readonly SolidColorBrush BrWarm = MakeBrush("#FFFFB04D");
         private static readonly SolidColorBrush BrCool = MakeBrush("#FFE8E8F0");
         private static readonly SolidColorBrush BrGray = MakeBrush("#FF9A9AA8");
-        private static readonly SolidColorBrush BrLabel = MakeBrush("#FFA3ADBE");
         private static readonly SolidColorBrush BrUnit = MakeBrush("#FF78808F");
         private static readonly SolidColorBrush BrDrag = MakeBrush("#FF4DD2FF");
 
@@ -70,9 +70,7 @@ namespace StatsOSD
         private bool _freeMode;                 // 自由位置模式（不再自动贴角）
         private bool _dragMode;                 // 拖动模式（临时解除鼠标穿透）
         private bool _dragging;
-        private Point _dragCursorStart;         // 按下时的屏幕坐标（设备像素）
-        private double _dpiScaleX = 1, _dpiScaleY = 1;
-        private double _dragLeft, _dragTop;
+        private Vector _dragOffset;             // 鼠标相对窗口左上角的设备像素
         private DispatcherTimer _dragTimeout;
         private int _dragTimeoutSeconds;
 
@@ -92,10 +90,13 @@ namespace StatsOSD
         /// <summary>硬件型号（显示在色块内）</summary>
         public void SetModels(string cpu, string gpu, string mem = null)
         {
+            cpu ??= "";
+            gpu ??= "";
+            mem ??= "";
             if (_cpuModel == cpu && _gpuModel == gpu && _memModel == mem) return;
-            _cpuModel = cpu ?? "";
-            _gpuModel = gpu ?? "";
-            _memModel = mem ?? "";
+            _cpuModel = cpu;
+            _gpuModel = gpu;
+            _memModel = mem;
             BuildContent();
         }
 
@@ -135,10 +136,12 @@ namespace StatsOSD
         /// <summary>硬件厂商（用于分组配色）</summary>
         public void SetVendors(string cpu, string gpu)
         {
+            cpu ??= "";
+            gpu ??= "";
             if (_cpuVendor == cpu && _gpuVendor == gpu) return;
-            _cpuVendor = cpu ?? "";
-            _gpuVendor = gpu ?? "";
-            BuildContent();
+            _cpuVendor = cpu;
+            _gpuVendor = gpu;
+            RefreshGroupBackgrounds();
         }
 
         private Brush GroupColor(string group)
@@ -156,27 +159,6 @@ namespace StatsOSD
             if (vendor == "AMD") return BrAmd;
             if (vendor == "NVIDIA") return BrNvidia;
             return BrGroupNeutral;
-        }
-
-        /// <summary>分组标签色块（半透明底色，包住该硬件的全部信息）</summary>
-        private Border MakeGroupBlock(string group, double fontSize)
-        {
-            return new Border
-            {
-                Background = Tint(GroupColor(group), 0x66),
-                CornerRadius = new CornerRadius(4 * Scale),
-                Padding = new Thickness(6 * Scale, 2 * Scale, 6 * Scale, 2 * Scale),
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                Child = new OutlinedText
-                {
-                    Text = group,
-                    FontName = FontName,
-                    FontSize = fontSize,
-                    FontWeight = FontWeights.Bold,
-                    TextBrush = Brushes.White
-                }
-            };
         }
 
         private static readonly Dictionary<uint, SolidColorBrush> _tintCache = new Dictionary<uint, SolidColorBrush>();
@@ -260,6 +242,7 @@ namespace StatsOSD
                     _dragTimeout.Tick += (s, e) =>
                     {
                         if (!_dragMode) { _dragTimeout.Stop(); return; }
+                        if (_dragging) return;
                         _dragTimeoutSeconds++;
                         if (_dragTimeoutSeconds >= 20)
                         {
@@ -295,16 +278,10 @@ namespace StatsOSD
             }
 
             if (!_dragMode) return;
+            if (!GetWindowRect(new WindowInteropHelper(this).Handle, out var bounds) || !CaptureMouse()) return;
+            _dragOffset = PointToScreen(e.GetPosition(this)) - new Point(bounds.Left, bounds.Top);
             _dragging = true;
-            // 用屏幕绝对坐标计算位移：不依赖窗口自身位置，避免拖动时的反馈震荡
-            _dragCursorStart = PointToScreen(e.GetPosition(this));
-            DpiScale dpi = VisualTreeHelper.GetDpi(this);
-            _dpiScaleX = dpi.DpiScaleX <= 0 ? 1 : dpi.DpiScaleX;
-            _dpiScaleY = dpi.DpiScaleY <= 0 ? 1 : dpi.DpiScaleY;
-            _dragLeft = Left;
-            _dragTop = Top;
             _dragTimeoutSeconds = 0;
-            CaptureMouse();
             e.Handled = true;
         }
 
@@ -313,20 +290,30 @@ namespace StatsOSD
             base.OnMouseMove(e);
             if (!_dragging) return;
 
-            // 纯自由拖动：按屏幕绝对坐标位移
-            Point cur = PointToScreen(e.GetPosition(this));
-            Left = _dragLeft + (cur.X - _dragCursorStart.X) / _dpiScaleX;
-            Top = _dragTop + (cur.Y - _dragCursorStart.Y) / _dpiScaleY;
+            // 混合 DPI 的屏幕之间也使用同一套 Win32 像素坐标。
+            Point origin = PointToScreen(e.GetPosition(this)) - _dragOffset;
+            SetWindowPos(new WindowInteropHelper(this).Handle, IntPtr.Zero,
+                (int)Math.Round(origin.X), (int)Math.Round(origin.Y), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
 
         protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
         {
             base.OnMouseLeftButtonUp(e);
             if (!_dragging) return;
-            _dragging = false;
-            ReleaseMouseCapture();
             e.Handled = true;
+            FinishDrag();
+        }
 
+        protected override void OnLostMouseCapture(MouseEventArgs e)
+        {
+            base.OnLostMouseCapture(e);
+            if (_dragging) FinishDrag();
+        }
+
+        private void FinishDrag()
+        {
+            _dragging = false;
+            if (IsMouseCaptured) ReleaseMouseCapture();
             _freeMode = true;
             App.Log("drag end -> " + Left.ToString("0") + "," + Top.ToString("0"));
             DragFinished?.Invoke(Left, Top);
@@ -339,6 +326,12 @@ namespace StatsOSD
             _freeMode = true;
             Left = x;
             Top = y;
+            EnsureFreePositionVisible();
+            App.Log("free position applied: " + Left.ToString("0") + "," + Top.ToString("0"));
+        }
+
+        private void EnsureFreePositionVisible()
+        {
             // WPF stores Left/Top in DIPs; compare the resulting HWND and monitor in screen pixels.
             IntPtr handle = new WindowInteropHelper(this).Handle;
             if (GetWindowRect(handle, out var bounds) && !WF.Screen.AllScreens.Any(screen =>
@@ -350,11 +343,10 @@ namespace StatsOSD
             }))
             {
                 Rect wa = SystemParameters.WorkArea;
-                App.Log("free position " + x.ToString("0") + "," + y.ToString("0") + " off-screen -> fallback to top-left");
+                App.Log("free position " + Left.ToString("0") + "," + Top.ToString("0") + " off-screen -> fallback to top-left");
                 Left = wa.Left + 14;
                 Top = wa.Top + 14;
             }
-            App.Log("free position applied: " + Left.ToString("0") + "," + Top.ToString("0"));
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -369,8 +361,7 @@ namespace StatsOSD
             int p = Math.Max(0, Math.Min(100, percent));
             if (p == _blockAlpha) return;
             _blockAlpha = p;
-            Card.Background = Brushes.Transparent;
-            BuildContent();
+            RefreshGroupBackgrounds();
         }
 
         private byte BlockAlpha
@@ -381,7 +372,8 @@ namespace StatsOSD
         public OverlayWindow()
         {
             InitializeComponent();
-            SizeChanged += (s, e) => ApplyCorner();
+            IsVisibleChanged += (s, e) => { if (IsVisible) PrepareDesktopContent(); };
+            SizeChanged += (s, e) => { if (!_freeMode) ApplyCorner(); };
             LocationChanged += (s, e) => UpdateWidthLimit();
             DpiChanged += (s, e) => UpdateWidthLimit();
         }
@@ -420,17 +412,16 @@ namespace StatsOSD
 
         public void ApplyCorner()
         {
-            if (!Dispatcher.CheckAccess())
-            {
-                Dispatcher.InvokeAsync(ApplyCorner);
-                return;
-            }
             UpdateWidthLimit();
-            if (_freeMode) return;          // 自由位置模式：不自动贴角
-            if (_positioning) return;
+            if (_positioning || _dragging) return;
             _positioning = true;
             try
             {
+                if (_freeMode)
+                {
+                    EnsureFreePositionVisible();
+                    return;
+                }
                 double w = ActualWidth, h = ActualHeight;
                 if (double.IsNaN(w) || w <= 0 || double.IsNaN(h) || h <= 0) return;
                 Rect wa = SystemParameters.WorkArea;
@@ -448,24 +439,27 @@ namespace StatsOSD
 
         // ---------- 配置驱动的渲染（显示项 / 布局预设 / 全局字体） ----------
 
-        private sealed class Cell
+        internal sealed class Cell
         {
             public MetricDef Def;
             public OutlinedText Value;
         }
 
         private Settings _cfg;
+        internal List<MetricDef> SelectedMetrics => Metrics.Resolve(_cfg?.Metrics);
+        private bool _desktopContentRequested;
         private Sample _lastSample;
         private readonly List<Cell> _cells = new List<Cell>();
 
-        // 动态列宽（按当前实际数值宽度实时计算）
-        private readonly List<List<OutlinedText>> _stdCards = new List<List<OutlinedText>>();
+        private bool _standardLayout;
+        internal event Action StandardContentChanged;
+        internal event Action StandardBackgroundChanged;
+
         private readonly List<ColumnDefinition> _detailCols = new List<ColumnDefinition>();
         private readonly List<OutlinedText> _detailVals = new List<OutlinedText>();
-        private readonly Dictionary<OutlinedText, double> _appliedWidth = new Dictionary<OutlinedText, double>();
 
         /// <summary>文字描边画笔（关闭时返回 null）——由 OutlinedText 用几何轮廓描线实现</summary>
-        private Brush OutlineBrush
+        internal Brush OutlineBrush
         {
             get { return (_cfg != null && _cfg.TextOutline) ? Brushes.Black : null; }
         }
@@ -480,10 +474,8 @@ namespace StatsOSD
         public void ApplyConfig(Settings cfg)
         {
             _cfg = cfg;
-            Warn.FontWeight = DragHint.FontWeight = DisplayTextWeight;
-            Warn.Effect = OutlineOrNull;
-            DragHint.Effect = OutlineOrNull;
             BuildContent();
+            StandardContentChanged?.Invoke();
         }
 
         internal double Scale
@@ -491,13 +483,13 @@ namespace StatsOSD
             get { return (_cfg == null || _cfg.FontScale <= 0) ? 1.0 : _cfg.FontScale; }
         }
 
-        private string FontName
+        internal string FontName
         {
             get { return (_cfg == null || string.IsNullOrWhiteSpace(_cfg.FontFamily)) ? "Consolas" : _cfg.FontFamily; }
         }
 
         private double ValueFontSize => 19 * Scale * 0.68;
-        private FontWeight DisplayTextWeight => _cfg?.TextBold == true ? FontWeights.Bold : FontWeights.Normal;
+        internal FontWeight DisplayTextWeight => _cfg?.TextBold == true ? FontWeights.Bold : FontWeights.Normal;
         // 粗体的笔画已经更宽，收细外缘以保留数字和单位的字腔。
         private double OutlineScale => Scale * (_cfg?.TextBold == true ? 0.75 : 1.0);
 
@@ -515,31 +507,54 @@ namespace StatsOSD
             text.InvalidateVisual();
         }
 
+        // Taskbar-only mode uses the settings and colors without constructing desktop metric controls.
+        internal void PrepareDesktopContent()
+        {
+            if (_desktopContentRequested) return;
+            _desktopContentRequested = true;
+            BuildContent();
+        }
+
         private void BuildContent()
         {
+            if (!_desktopContentRequested) return;
+            Warn.FontWeight = DragHint.FontWeight = DisplayTextWeight;
+            Warn.Effect = DragHint.Effect = OutlineOrNull;
             RowsPanel.Children.Clear();
             _cells.Clear();
-            _stdCards.Clear();
             _detailCols.Clear();
             _detailVals.Clear();
-            _appliedWidth.Clear();
             if (_cfg == null) return;
 
             RowsPanel.Orientation = _cfg.ArrangeGroupsHorizontally ? Orientation.Horizontal : Orientation.Vertical;
-            List<MetricDef> metrics = Metrics.Resolve(_cfg.Metrics);
+            List<MetricDef> metrics = SelectedMetrics;
             string preset = (_cfg.LayoutPreset ?? "standard").ToLowerInvariant();
+            _standardLayout = preset != "mini" && preset != "detailed";
             double baseSize = 19 * Scale;
 
             if (preset == "mini") BuildMini(metrics);
             else if (preset == "detailed") BuildDetailed(metrics, baseSize);
             else BuildStandard(metrics, baseSize);
-            if (_lastSample != null) Update(_lastSample);
+            Update(_lastSample);
         }
 
-        private void AddGroup(string group, UIElement content, Thickness padding)
+        private void RefreshGroupBackgrounds()
         {
-            RowsPanel.Children.Add(new Border
+            ApplyGroupBackgrounds(RowsPanel);
+            StandardBackgroundChanged?.Invoke();
+        }
+
+        private void ApplyGroupBackgrounds(Panel host)
+        {
+            foreach (Border block in host.Children)
+                block.Background = GetGroupBackground((string)block.Tag);
+        }
+
+        private void AddGroup(Panel host, string group, UIElement content, Thickness padding)
+        {
+            host.Children.Add(new Border
             {
+                Tag = group,
                 Background = GetGroupBackground(group),
                 VerticalAlignment = VerticalAlignment.Top,
                 Padding = padding,
@@ -573,7 +588,7 @@ namespace StatsOSD
             try
             {
                 var tf = new Typeface(new FontFamily(FontName), FontStyles.Normal, DisplayTextWeight, FontStretches.Normal);
-                var ft = new FormattedText(text ?? "", System.Globalization.CultureInfo.CurrentUICulture,
+                var ft = new FormattedText(text ?? "", CultureInfo.CurrentUICulture,
                     FlowDirection.LeftToRight, tf, fontSize, Brushes.White, VisualTreeHelper.GetDpi(this).PixelsPerDip);
                 return ft.Width;
             }
@@ -585,15 +600,18 @@ namespace StatsOSD
         {
             string sample = string.IsNullOrEmpty(def.WidthSample) ? "888" : def.WidthSample;
             double w = MeasureText(sample, valueSize);
-            if (!string.IsNullOrEmpty(def.Suffix))
-            {
-                string sfx = def.Suffix.Length >= 2 && char.IsLetter(def.Suffix[0]) ? " " + def.Suffix : def.Suffix;
-                w += MeasureText(sfx, valueSize * smallScale);
-            }
+            string suffix = DisplaySuffix(def);
+            if (suffix.Length > 0) w += MeasureText(suffix, valueSize * smallScale);
             return w;
         }
 
-        /// <summary>标准布局：每组一块（卡片），块内是型号 + 各项数值；列宽按本卡最坏情况计算</summary>
+        internal static string DisplaySuffix(MetricDef def)
+        {
+            string suffix = def.Suffix ?? "";
+            return suffix.Length >= 2 && char.IsLetter(suffix[0]) ? " " + suffix : suffix;
+        }
+
+        /// <summary>标准布局按硬件分组，每张卡片显示标题和所选指标。</summary>
         private void BuildStandard(List<MetricDef> metrics, double baseSize)
         {
             List<List<MetricDef>> groups = GroupByOrder(metrics);
@@ -601,47 +619,38 @@ namespace StatsOSD
 
             foreach (List<MetricDef> group in groups)
             {
-                // 本卡的列宽（不跨卡共享，避免被别行的长值撑出空隙）
-                var colWidth = new double[group.Count];
-                for (int i = 0; i < group.Count; i++)
-                    colWidth[i] = Math.Max(ValueWidth(group[i], valueSize, 0.78) + 3 * Scale, 22 * Scale);
                 var row = new StackPanel
                 {
-                    Orientation = Orientation.Horizontal
+                    Orientation = Orientation.Horizontal,
+                    HorizontalAlignment = HorizontalAlignment.Left
                 };
-                // 色块内容 = 第一行（硬件型号）+ 第二行（标签与数值）
                 var content = new StackPanel();
-                string model = ModelFor(group[0].Group);
-                if (!string.IsNullOrEmpty(model))
+                string title = ModelFor(group[0].Group);
+                if (!string.IsNullOrEmpty(title))
                 {
-                    OutlinedText mt = MakeModelText(model, baseSize);
-                    mt.Margin = new Thickness(0, 0, 0, 2 * Scale);
-                    content.Children.Add(mt);
+                    var heading = MakeModelText(title, baseSize);
+                    heading.Margin = new Thickness(0, 0, 0, 2 * Scale);
+                    content.Children.Add(heading);
                 }
                 content.Children.Add(row);
 
                 bool first = true;
-                var cardCells = new List<OutlinedText>();
                 for (int i = 0; i < group.Count; i++)
                 {
                     MetricDef def = group[i];
                     var tb = new OutlinedText
                     {
                         Alignment = TextAlignment.Left,
-                        Width = colWidth[i],
                         Margin = new Thickness(first ? 0 : 6 * Scale, 0, 0, 0),
                         VerticalAlignment = VerticalAlignment.Center
                     };
                     StyleMetricText(tb, label: false);
-                    _appliedWidth[tb] = colWidth[i];
-                    cardCells.Add(tb);
+                    tb.Width = Math.Max(ValueWidth(def, valueSize, 0.78) + 3 * Scale, 22 * Scale);
                     _cells.Add(new Cell { Def = def, Value = tb });
                     row.Children.Add(tb);
                     first = false;
                 }
-                _stdCards.Add(cardCells);
-
-                AddGroup(group[0].Group, content, new Thickness(7 * Scale, 4 * Scale, 7 * Scale, 4 * Scale));
+                AddGroup(RowsPanel, group[0].Group, content, new Thickness(7 * Scale, 4 * Scale, 7 * Scale, 4 * Scale));
             }
         }
 
@@ -661,7 +670,7 @@ namespace StatsOSD
                 };
                 StyleMetricText(tb, label: false);
                 _cells.Add(new Cell { Def = def, Value = tb });
-                AddGroup(def.Group, tb, new Thickness(6 * Scale, 3 * Scale, 6 * Scale, 3 * Scale));
+                AddGroup(RowsPanel, def.Group, tb, new Thickness(6 * Scale, 3 * Scale, 6 * Scale, 3 * Scale));
             }
         }
 
@@ -728,38 +737,25 @@ namespace StatsOSD
                     StyleMetricText(val, label: false);
                     Grid.SetColumn(val, 1);
                     _detailVals.Add(val);
-                    _appliedWidth[val] = valWidth;
 
                     _cells.Add(new Cell { Def = def, Value = val });
                     grid.Children.Add(nameRow);
                     grid.Children.Add(val);
                     content.Children.Add(grid);
                 }
-                AddGroup(group[0].Group, content, new Thickness(0));
+                AddGroup(RowsPanel, group[0].Group, content, new Thickness(0));
             }
         }
 
         public void Update(Sample s)
         {
             _lastSample = s;
-            bool widthsChanged = false;
-            foreach (Cell c in _cells)
-            {
-                double? v = SafeGet(c.Def, s);
-                OutlinedText ot = c.Value;
-                string text = c.Def.Text != null ? c.Def.Text(s) : Metrics.Format(c.Def, v);
-                // 多字母单位（GB/MB/MHz/RPM）前留一个空格，符号单位（°C %）保持紧凑
-                string sfx = c.Def.Suffix ?? "";
-                if (sfx.Length >= 2 && char.IsLetter(sfx[0])) sfx = " " + sfx;
-                string suffix = v.HasValue ? sfx : "";
-                widthsChanged |= ot.Text != text || ot.Suffix != suffix;
-                ot.Text = text;
-                ot.Suffix = suffix;
-                ot.TextBrush = ColorFor(c.Def, v);
-            }
+            if (!_desktopContentRequested) return;
+            if (UpdateCells(_cells, s, _standardLayout) && _detailVals.Count > 0)
+                ApplyDetailedWidths();
 
             // 提示
-            if (!string.IsNullOrEmpty(s.Warn))
+            if (!string.IsNullOrEmpty(s?.Warn))
             {
                 Warn.Visibility = Visibility.Visible;
                 Warn.Text = s.Warn;
@@ -769,50 +765,48 @@ namespace StatsOSD
                 Warn.Visibility = Visibility.Collapsed;
             }
 
-            if (widthsChanged) ApplyDynamicWidths();
         }
 
-        /// <summary>按当前实际数值宽度重算列宽：加宽立即生效，明显变窄才收缩（避免位数变化时来回跳）</summary>
-        private void ApplyDynamicWidths()
+        internal bool UpdateCells(List<Cell> cells, Sample sample, bool fitIndividually)
         {
-            foreach (List<OutlinedText> card in _stdCards)
+            bool changed = false;
+            foreach (Cell cell in cells)
             {
-                // 每个数值各按自身实际宽度（不取卡内最大值，否则短值会被撑出空隙）
-                foreach (OutlinedText t in card) SetCellWidth(t, TextWidthOf(t) + 3 * Scale);
+                var metric = cell.Def;
+                double? value = sample == null ? null : SafeGet(metric, sample);
+                if (value.HasValue && !double.IsFinite(value.Value)) value = null;
+                var text = cell.Value;
+                string number = value.HasValue && metric.Text != null ? metric.Text(sample) : Metrics.Format(metric, value);
+                string suffix = value.HasValue ? DisplaySuffix(metric) : "";
+                text.TextBrush = ColorFor(metric, value);
+                if (text.Text == number && text.Suffix == suffix) continue;
+                text.Text = number;
+                text.Suffix = suffix;
+                if (fitIndividually) SetCellWidth(text, text.ContentWidth + 3 * Scale);
+                changed = true;
             }
-
-            if (_detailVals.Count > 0)
-            {
-                double max = 0;
-                foreach (OutlinedText t in _detailVals) max = Math.Max(max, TextWidthOf(t));
-                double want = max + 3 * Scale;
-                foreach (OutlinedText t in _detailVals) SetCellWidth(t, want);
-                foreach (ColumnDefinition cd in _detailCols)
-                {
-                    double colWant = want + 14 * Scale;
-                    if (Math.Abs(cd.Width.Value - colWant) > 1) cd.Width = new GridLength(colWant);
-                }
-            }
+            return changed;
         }
 
-        private double TextWidthOf(OutlinedText t)
+        private void ApplyDetailedWidths()
         {
-            double w = MeasureText(t.Text, t.FontSize);
-            if (!string.IsNullOrEmpty(t.Suffix)) w += MeasureText(t.Suffix, t.FontSize * t.SmallScale);
-            return w;
+            double max = 0;
+            foreach (OutlinedText t in _detailVals) max = Math.Max(max, t.ContentWidth);
+            double want = max + 3 * Scale;
+            foreach (OutlinedText t in _detailVals) SetCellWidth(t, want);
+            foreach (ColumnDefinition cd in _detailCols)
+            {
+                double colWant = want + 14 * Scale;
+                if (Math.Abs(cd.Width.Value - colWant) > 1) cd.Width = new GridLength(colWant);
+            }
         }
 
         private void SetCellWidth(OutlinedText t, double want)
         {
-            double cur;
-            if (_appliedWidth.TryGetValue(t, out cur))
-            {
-                bool grow = want > cur + 0.5;
-                bool shrink = want < cur - 2 * Scale;   // 略微变窄就收紧，避免出现明显空隙
-                if (!grow && !shrink) return;
-            }
+            bool grow = want > t.Width + 0.5;
+            bool shrink = want < t.Width - 2 * Scale;
+            if (!grow && !shrink) return;
             t.Width = want;
-            _appliedWidth[t] = want;
         }
 
         private static double? SafeGet(MetricDef def, Sample s)
@@ -833,7 +827,15 @@ namespace StatsOSD
         /// <summary>把面板自身渲染成 PNG（排版自检用；叠加在中性底色上以便看清半透明效果）</summary>
         public void SaveSnapshot(string path)
         {
-            double w = ActualWidth, h = ActualHeight;
+            PrepareDesktopContent();
+            if (!IsVisible)
+            {
+                UpdateWidthLimit();
+                Card.Measure(new Size(MaxWidth, double.PositiveInfinity));
+                Card.Arrange(new Rect(0, 0, Math.Max(MinWidth, Card.DesiredSize.Width), Card.DesiredSize.Height));
+            }
+            else UpdateLayout();
+            double w = Card.ActualWidth, h = Card.ActualHeight;
             if (double.IsNaN(w) || w <= 0 || double.IsNaN(h) || h <= 0) return;
 
             var visual = new DrawingVisual();

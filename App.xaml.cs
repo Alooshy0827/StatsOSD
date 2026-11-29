@@ -31,7 +31,10 @@ namespace StatsOSD
         // 后台采样：采样跑在独立线程，界面只读缓存 —— 底层驱动卡住时界面不会跟着冻结
         private System.Threading.Timer _sampler;
         private volatile Sample _latest;
-        private long _lastSampleTicksUtc;
+        private Sample _displaySample;
+        private long _watchdogStart;
+        private static readonly Sample InitializingSample = new Sample { Warn = "正在初始化传感器…" };
+        private static readonly Sample InitialTimeoutSample = new Sample { Warn = "传感器无响应，正在等待首次读数…" };
         private readonly object _sensorGate = new object();
         private long _nextOpenAttempt;
         private volatile bool _stopping;
@@ -55,6 +58,7 @@ namespace StatsOSD
         private readonly WF.ToolStripMenuItem[] _miLayout = new WF.ToolStripMenuItem[3];
         private WF.ToolStripMenuItem _miHorizontalGroups;
         private WF.ToolStripMenuItem _miVerticalGroups;
+        private WF.ToolStripMenuItem _miTaskbarCompact, _miTaskbarDetailed;
         private readonly WF.ToolStripMenuItem[] _miFont = new WF.ToolStripMenuItem[4];
         private WF.ToolStripMenuItem _miOutline;
         private readonly WF.ToolStripMenuItem[] _miIconPlace = new WF.ToolStripMenuItem[2];
@@ -85,8 +89,6 @@ namespace StatsOSD
                 _singleInstance = mutex;
             }
 
-            RotateLogIfNeeded();
-
             _cfg = Settings.Load();
             _cfg.SaveFailed += OnSettingsSaveFailed;
             _demo = HasFlag(e.Args, "--demo");
@@ -109,6 +111,7 @@ namespace StatsOSD
             _overlay.DoubleClicked = OpenTaskManager;
             _overlay.SetPassthrough(_cfg.ClickThrough);
             SetBackgroundAlpha(_cfg.BackgroundAlpha);
+            _taskbarReadings.SetDetailed(_cfg.TaskbarDetailed, _overlay);
             _taskbarReadings.SetEnabled(_cfg.ShowTaskbarReadings);
             _overlay.IsVisibleChanged += (s, a) =>
             {
@@ -169,13 +172,15 @@ namespace StatsOSD
                     bool? cur = TrayPlacement.IsPromoted();
                     Log("traypos status -> " + (cur == null ? "未知（没有一致的可读位置记录）" : (cur.Value ? "常显区" : "溢出区")));
                 }
-                else
+                else if (string.Equals(tpArg, "promoted", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(tpArg, "overflow", StringComparison.OrdinalIgnoreCase))
                 {
                     string msg;
                     bool ok = TrayPlacement.SetPromoted(
                         string.Equals(tpArg, "promoted", StringComparison.OrdinalIgnoreCase), out msg);
                     Log("traypos " + tpArg + " -> " + (ok ? "OK" : "FAIL") + " / " + msg);
                 }
+                else Log("invalid --traypos argument: " + tpArg);
                 ExitApp();
                 return;
             }
@@ -235,6 +240,7 @@ namespace StatsOSD
             if (_demo) Log("demo mode: 使用合成数据（不读取真实传感器）");
 
             // 采样在后台线程进行（每秒一次），界面永不因驱动调用而卡死
+            _watchdogStart = Environment.TickCount64;
             _sampler = new System.Threading.Timer(DoSample, null, 0, 1000);
             Log("background sampler started");
         }
@@ -289,17 +295,21 @@ namespace StatsOSD
 
         private void OnDisplayChanged(object sender, EventArgs e)
         {
-            _overlay?.ApplyCorner();
+            if (!_stopping) Dispatcher.InvokeAsync(() => { if (!_stopping) _overlay?.ApplyCorner(); });
         }
 
         /// <summary>系统睡眠/休眠期间采样本就不会进行，恢复时重置时间戳，避免看门狗误报"传感器无响应"</summary>
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
-            if (e.Mode != PowerModes.Resume) return;
-            Interlocked.Exchange(ref _lastSampleTicksUtc, DateTime.UtcNow.Ticks);
-            _stallLogged = false;
-            Log("system resumed from sleep (watchdog timer reset)");
-            _overlay?.ApplyCorner();
+            if (e.Mode != PowerModes.Resume || _stopping) return;
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (_stopping) return;
+                _watchdogStart = Environment.TickCount64;
+                _stallLogged = false;
+                Log("system resumed from sleep (watchdog timer reset)");
+                _overlay?.ApplyCorner();
+            });
         }
 
         private void OnTick(object sender, EventArgs e)
@@ -324,24 +334,17 @@ namespace StatsOSD
             }
 
             Sample s = _latest;
-            if (s == null)
-            {
-                _taskbarReadings.Update(null);
-                _overlay.Update(new Sample { Warn = "正在初始化传感器…" });
-                return;
-            }
-
-            // 看门狗：采样停滞超过 5 秒时明确提示，而不是让界面看起来"卡死"
-            double ageSec = (DateTime.UtcNow - new DateTime(Interlocked.Read(ref _lastSampleTicksUtc), DateTimeKind.Utc)).TotalSeconds;
-            if (ageSec > 5)
+            if (s != null && s.CollectedAt < _watchdogStart) s = null;
+            // Use elapsed time so adjusting the system clock cannot mark a healthy sample stale.
+            long ageMs = Environment.TickCount64 - Math.Max(_watchdogStart, s?.CollectedAt ?? 0);
+            bool stalled = ageMs > 5000;
+            if (stalled)
             {
                 if (!_stallLogged)
                 {
                     _stallLogged = true;
-                    Log("watchdog: sampling stalled for " + ageSec.ToString("0") + "s");
+                    Log("watchdog: sampling stalled for " + ageMs / 1000 + "s");
                 }
-                s = s.Clone();
-                s.Warn = "传感器无响应（显示为最后已知值）";
             }
             else if (_stallLogged)
             {
@@ -349,7 +352,15 @@ namespace StatsOSD
                 Log("watchdog: sampling recovered");
             }
 
-            _overlay.Update(s);
+            _taskbarReadings.Update(stalled ? null : s);
+            if (s == null) s = stalled ? InitialTimeoutSample : InitializingSample;
+            else if (stalled)
+            {
+                s = s.Clone();
+                s.Warn = "传感器无响应（显示为最后已知值）";
+            }
+            _displaySample = s;
+            if (_overlay.IsVisible) _overlay.Update(s);
 
             if (s.Warn != _lastWarn)
             {
@@ -363,10 +374,8 @@ namespace StatsOSD
                     s.CpuTemp, s.CpuLoad, s.CpuPower, s.GpuTemp, s.GpuLoad, s.GpuPower));
             }
 
-            _taskbarReadings.Update(ageSec > 5 ? null : s);
-            string tip = s.CpuTemp.HasValue ? "CPU " + s.CpuTemp.Value.ToString("0") + "\u00B0C" : "CPU --";
-            tip += s.GpuTemp.HasValue ? "  GPU " + s.GpuTemp.Value.ToString("0") + "\u00B0C" : "  GPU --";
-            try { if (tip.Length > 60) tip = tip.Substring(0, 60); _tray.Text = tip; } catch { }
+            string tip = stalled ? "传感器无响应" : $"CPU {s.CpuTemp?.ToString("0°C") ?? "--"}  GPU {s.GpuTemp?.ToString("0°C") ?? "--"}";
+            if (_tray.Text != tip) _tray.Text = tip;
         }
 
         /// <summary>后台采样线程：绝不阻塞 UI；上一次没返回（可能卡在驱动里）就跳过本次</summary>
@@ -376,25 +385,17 @@ namespace StatsOSD
             try
             {
                 if (_stopping) return;
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-
-                if (_demo)
+                long start = Environment.TickCount64;
+                if (!_demo && !_sensors.IsOpen && start >= _nextOpenAttempt)
                 {
-                    _latest = MakeDemoSample();
+                    _sensors.Open();
+                    _nextOpenAttempt = Environment.TickCount64 + 10000;
                 }
-                else
-                {
-                    if (!_sensors.IsOpen && Environment.TickCount64 >= _nextOpenAttempt)
-                    {
-                        _sensors.Open();
-                        _nextOpenAttempt = Environment.TickCount64 + 10000;
-                    }
-                    _latest = _sensors.Sample();
-                }
-
-                Interlocked.Exchange(ref _lastSampleTicksUtc, DateTime.UtcNow.Ticks);
-                sw.Stop();
-                if (sw.ElapsedMilliseconds > 2000) Log("slow sample: " + sw.ElapsedMilliseconds + " ms");
+                Sample sample = _demo ? MakeDemoSample() : _sensors.Sample();
+                sample.CollectedAt = Environment.TickCount64;
+                _latest = sample;
+                long elapsed = sample.CollectedAt - start;
+                if (elapsed > 2000) Log("slow sample: " + elapsed + " ms");
             }
             catch (Exception ex)
             {
@@ -404,21 +405,6 @@ namespace StatsOSD
             {
                 Monitor.Exit(_sensorGate);
             }
-        }
-
-        /// <summary>日志轮转：超过 512KB 归档为 .old，避免无限增长</summary>
-        private static void RotateLogIfNeeded()
-        {
-            try
-            {
-                string logPath = Path.Combine(Path.GetTempPath(), "statsosd.log");
-                if (!File.Exists(logPath)) return;
-                if (new FileInfo(logPath).Length < 512 * 1024) return;
-                string old = logPath + ".old";
-                if (File.Exists(old)) File.Delete(old);
-                File.Move(logPath, old);
-            }
-            catch { }
         }
 
         // ---------- tray ----------
@@ -439,9 +425,19 @@ namespace StatsOSD
             _miDrag.Enabled = _cfg.ShowDesktopOverlay;
             menu.Items.Add(new WF.ToolStripSeparator());
 
-            BuildDesktopMenu(Add(menu.Items, "桌面面板"));
+            BuildDesktopMenu(Add(menu.Items, "悬浮窗设置"));
+            var taskbarLayout = Add(menu.Items, "任务栏布局");
+            _miTaskbarCompact = AddChoice(taskbarLayout, "简洁", (s, e) => SetTaskbarLayout(false));
+            _miTaskbarCompact.ToolTipText = "显示 CPU、GPU 温度和内存占用率";
+            _miTaskbarDetailed = AddChoice(taskbarLayout, "详细", (s, e) => SetTaskbarLayout(true));
+            _miTaskbarDetailed.ToolTipText = "CPU 和 GPU 按相同指标对齐，内存单独显示";
+            SyncTaskbarLayoutChecks();
+            var metrics = Add(menu.Items, "共用指标");
+            metrics.ToolTipText = "用于悬浮窗和详细任务栏布局";
+            BuildMetricsMenu(metrics);
             BuildAppearanceMenu(Add(menu.Items, "共用外观"));
 
+            menu.Items.Add(new WF.ToolStripSeparator());
             var system = Add(menu.Items, "启动与托盘");
             _miAutoStart = AddToggle(system.DropDownItems, "开机自启", (s, e) => ToggleAutoStart(), false);
             var iconPosition = Add(system.DropDownItems, "托盘图标位置");
@@ -496,10 +492,8 @@ namespace StatsOSD
             }
         }
 
-        private void BuildDesktopMenu(WF.ToolStripMenuItem desktop)
+        private void BuildMetricsMenu(WF.ToolStripMenuItem metrics)
         {
-            var items = desktop.DropDownItems;
-            var metrics = Add(items, "显示指标");
             foreach (var group in Metrics.All.GroupBy(metric => metric.Group))
             {
                 var submenu = Add(metrics.DropDownItems, group.Key == "Mem" ? "内存" : group.Key);
@@ -515,7 +509,11 @@ namespace StatsOSD
                     _miMetrics.Add(item);
                 }
             }
+        }
 
+        private void BuildDesktopMenu(WF.ToolStripMenuItem desktop)
+        {
+            var items = desktop.DropDownItems;
             var layout = Add(items, "布局");
             string[] names = { "迷你", "标准", "详细" };
             for (int i = 0; i < names.Length; i++)
@@ -642,6 +640,21 @@ namespace StatsOSD
         {
             _cfg.LayoutPreset = preset;
             ApplyDesktopLayout();
+        }
+
+        private void SyncTaskbarLayoutChecks()
+        {
+            _miTaskbarCompact.Checked = !_cfg.TaskbarDetailed;
+            _miTaskbarDetailed.Checked = _cfg.TaskbarDetailed;
+        }
+
+        private void SetTaskbarLayout(bool detailed)
+        {
+            if (_cfg.TaskbarDetailed == detailed) return;
+            _cfg.TaskbarDetailed = detailed;
+            _cfg.Save();
+            SyncTaskbarLayoutChecks();
+            _taskbarReadings.SetDetailed(detailed, _overlay);
         }
 
         private void SetGroupDirection(bool horizontal)
@@ -775,8 +788,7 @@ namespace StatsOSD
                 {
                     string detail = "";
                     bool ok = true;
-                    if (syncStartup && AutoStart.ReadState(out _) == true)
-                        AutoStart.Sync();
+                    if (syncStartup) AutoStart.Sync();
                     if (autoStart.HasValue)
                         ok = autoStart.Value ? AutoStart.Enable(out detail) : AutoStart.Disable(out detail);
                     else if (promoted.HasValue)
@@ -794,7 +806,11 @@ namespace StatsOSD
                 string message = result.detail;
                 if (result.ok && !matches)
                     message = (autoStart.HasValue ? result.readError : null) ?? "Windows 回读的状态与请求不一致，请重新打开菜单检查。";
-                if (success && promoted.HasValue) ReRegisterTrayIcon();
+                if (success && promoted.HasValue)
+                {
+                    await ReRegisterTrayIconAsync();
+                    if (_stopping) return;
+                }
                 string setting = autoStart.HasValue ? "开机自启" : "托盘图标位置";
                 Log(setting + (success ? " OK: " : " FAIL: ") + message);
                 _tray.ShowBalloonTip(4000, setting + (success ? "已更新" : "设置失败"), message,
@@ -818,13 +834,13 @@ namespace StatsOSD
         }
 
         /// <summary>注销并重新注册托盘图标，促使资源管理器重新读取托盘位置设置</summary>
-        private void ReRegisterTrayIcon()
+        private async Task ReRegisterTrayIconAsync()
         {
             try
             {
                 _tray.Visible = false;
-                System.Threading.Thread.Sleep(150);
-                _tray.Visible = true;
+                await Task.Delay(150);
+                if (!_stopping) _tray.Visible = true;
             }
             catch (Exception ex) { Log("re-register tray icon error: " + ex.Message); }
         }
@@ -875,6 +891,7 @@ namespace StatsOSD
 
         private void ShowDesktopOverlay()
         {
+            if (_displaySample != null) _overlay.Update(_displaySample);
             _overlay.Show();
             if (string.Equals(_cfg.PositionMode, "free", StringComparison.OrdinalIgnoreCase))
                 _overlay.SetFreePosition(_cfg.FreeX, _cfg.FreeY);
@@ -1041,7 +1058,14 @@ namespace StatsOSD
                 if (!close.Wait(1500)) Log("sensor operation still busy during exit");
             }
             _taskbarReadings?.Dispose();
-            _tray?.Dispose();
+            if (_tray != null)
+            {
+                var menu = _tray.ContextMenuStrip;
+                var icon = _tray.Icon;
+                _tray.Dispose();
+                menu?.Dispose();
+                icon?.Dispose();
+            }
             try { SystemEvents.DisplaySettingsChanged -= OnDisplayChanged; } catch { }
             try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
             _singleInstance?.ReleaseMutex();
@@ -1061,12 +1085,10 @@ namespace StatsOSD
                 {
                     using (var s = res.Stream)
                     {
-                        var ms = new MemoryStream();
-                        s.CopyTo(ms);
-                        ms.Position = 0;
                         int sz = WF.SystemInformation.SmallIconSize.Width;
                         if (sz <= 0) sz = 16;
-                        return new D.Icon(ms, new D.Size(sz, sz));
+                        using var icon = new D.Icon(s, new D.Size(sz, sz));
+                        return (D.Icon)icon.Clone();
                     }
                 }
             }
@@ -1081,11 +1103,8 @@ namespace StatsOSD
             if (res == null) return null;
             using (var s = res.Stream)
             {
-                var ms = new MemoryStream();
-                s.CopyTo(ms);
-                ms.Position = 0;
                 return System.Windows.Media.Imaging.BitmapFrame.Create(
-                    ms,
+                    s,
                     System.Windows.Media.Imaging.BitmapCreateOptions.None,
                     System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
             }
@@ -1102,14 +1121,30 @@ namespace StatsOSD
             catch { return false; }
         }
 
+        private static readonly object LogLock = new();
+
         public static void Log(string msg)
         {
-            try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "statsosd.log"), DateTime.Now.ToString("HH:mm:ss") + " " + msg + Environment.NewLine); } catch { }
+            lock (LogLock)
+            {
+                try
+                {
+                    var file = new FileInfo(Path.Combine(Path.GetTempPath(), "statsosd.log"));
+                    if (file.Exists && file.Length >= 512 * 1024)
+                        File.Move(file.FullName, file.FullName + ".old", overwrite: true);
+                    File.AppendAllText(file.FullName, DateTime.Now.ToString("HH:mm:ss") + " " + msg + Environment.NewLine);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
     }
 
     internal static class IconFactory
     {
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr icon);
+
         public static D.Icon Make()
         {
             using var bmp = new D.Bitmap(16, 16);
@@ -1121,7 +1156,13 @@ namespace StatsOSD
                 using var pen = new D.Pen(D.Color.White, 1.8f);
                 g.DrawLine(pen, 8, 9, 12, 5);
             }
-            return D.Icon.FromHandle(bmp.GetHicon());
+            IntPtr handle = bmp.GetHicon();
+            try
+            {
+                using var borrowed = D.Icon.FromHandle(handle);
+                return (D.Icon)borrowed.Clone();
+            }
+            finally { DestroyIcon(handle); }
         }
     }
 }

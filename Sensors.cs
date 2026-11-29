@@ -1,12 +1,12 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
+using System.Runtime.InteropServices;
 using LibreHardwareMonitor.Hardware;
 
 namespace StatsOSD
 {
     public sealed class Sample
     {
+        internal long CollectedAt;
         public double? CpuTemp;
         public double? CpuLoad;
         public double? CpuPower;
@@ -29,7 +29,7 @@ namespace StatsOSD
             {
                 return CpuTemp.HasValue || GpuTemp.HasValue || CpuLoad.HasValue || GpuLoad.HasValue
                     || CpuPower.HasValue || GpuPower.HasValue || CpuClock.HasValue || GpuHotspot.HasValue
-                    || GpuClock.HasValue || GpuVram.HasValue || GpuFan.HasValue || MemPercent.HasValue;
+                    || GpuClock.HasValue || GpuVram.HasValue || GpuFan.HasValue || MemPercent.HasValue || MemUsedGb.HasValue;
             }
         }
 
@@ -43,8 +43,8 @@ namespace StatsOSD
     public sealed class Sensors
     {
         private Computer _computer;
-        private readonly List<IHardware> _cpus = new List<IHardware>();
-        private readonly List<IHardware> _gpus = new List<IHardware>();
+        private IHardware _cpu;
+        private IHardware _gpu;
         private volatile bool _opened;
         public bool IsOpen => _opened;
 
@@ -178,31 +178,26 @@ namespace StatsOSD
                     IsStorageEnabled = false
                 };
                 _computer.Open();
-                RefreshAll();
-
+                // Keep the model and every metric on its card tied to the same physical device.
                 foreach (IHardware hw in _computer.Hardware)
                 {
-                    if (hw.HardwareType == HardwareType.Cpu)
-                        _cpus.Add(hw);
-                    else if (hw.HardwareType == HardwareType.GpuNvidia ||
-                             hw.HardwareType == HardwareType.GpuAmd ||
-                             hw.HardwareType == HardwareType.GpuIntel)
-                        _gpus.Add(hw);
+                    if (hw.HardwareType == HardwareType.Cpu) _cpu ??= hw;
+                    else if (hw.HardwareType == HardwareType.GpuNvidia || hw.HardwareType == HardwareType.GpuAmd ||
+                             hw.HardwareType == HardwareType.GpuIntel) _gpu ??= hw;
                 }
-                CpuVendor = _cpus.Count > 0 ? DetectCpuVendor(_cpus[0].Name) : "";
-                CpuName = _cpus.Count > 0 ? _cpus[0].Name : "";
-                MemType = ReadMemoryType();
-                if (_gpus.Count > 0)
+                CpuName = _cpu?.Name ?? "";
+                GpuName = _gpu?.Name ?? "";
+                CpuVendor = DetectCpuVendor(CpuName);
+                GpuVendor = _gpu?.HardwareType switch
                 {
-                    HardwareType t = _gpus[0].HardwareType;
-                    GpuVendor = t == HardwareType.GpuNvidia ? "NVIDIA"
-                              : t == HardwareType.GpuAmd ? "AMD"
-                              : t == HardwareType.GpuIntel ? "Intel" : "";
-                    GpuName = _gpus[0].Name;
-                }
+                    HardwareType.GpuNvidia => "NVIDIA",
+                    HardwareType.GpuAmd => "AMD",
+                    HardwareType.GpuIntel => "Intel",
+                    _ => ""
+                };
+                MemType = ReadMemoryType();
                 _opened = true;
-                App.Log("sensors open ok: cpus=" + _cpus.Count + ", gpus=" + _gpus.Count
-                        + ", cpuVendor=" + (CpuVendor == "" ? "?" : CpuVendor)
+                App.Log("sensors open ok: cpuVendor=" + (CpuVendor == "" ? "?" : CpuVendor)
                         + ", gpuVendor=" + (GpuVendor == "" ? "?" : GpuVendor)
                         + ", mem=" + (MemType == "" ? "?" : MemType));
             }
@@ -216,45 +211,29 @@ namespace StatsOSD
         public Sample Sample()
         {
             var r = new Sample();
-            double?[] mem = ReadMemory();
-            r.MemPercent = mem[0];
-            r.MemUsedGb = mem[1];
-            r.MemTotalGb = mem[2];
+            ReadMemory(r);
             if (!_opened || _computer == null)
             {
                 r.Warn = "传感器初始化中…";
                 return r;
             }
 
-            try { RefreshAll(); }
-            catch (Exception ex)
-            {
-                r.Warn = "读取失败：" + ex.Message;
-                return r;
-            }
+            ISensor[] cpu = ReadDevice(_cpu, r);
+            r.CpuTemp = Pick(cpu, SensorType.Temperature, CpuTemps) ?? HottestCpuTemperature(cpu);
+            r.CpuLoad = Pick(cpu, SensorType.Load, CpuLoads, maximumFallback: true);
+            r.CpuPower = Pick(cpu, SensorType.Power, CpuPowers, maximumFallback: true);
+            r.CpuClock = Pick(cpu, SensorType.Clock, CpuClocks, maximumFallback: true);
 
-            foreach (IHardware cpu in _cpus)
-            {
-                if (r.CpuTemp == null) r.CpuTemp = PickTemp(cpu, "CPU");
-                if (r.CpuLoad == null) r.CpuLoad = PickLoad(cpu, "CPU");
-                if (r.CpuPower == null) r.CpuPower = PickPower(cpu, "CPU");
-                if (r.CpuClock == null) r.CpuClock = PickClock(cpu, "CPU");
-                if (r.CpuTemp.HasValue && r.CpuLoad.HasValue && r.CpuPower.HasValue && r.CpuClock.HasValue) break;
-            }
+            ISensor[] gpu = ReadDevice(_gpu, r);
+            r.GpuTemp = Pick(gpu, SensorType.Temperature, GpuTemps, exact: true);
+            r.GpuLoad = Pick(gpu, SensorType.Load, GpuLoads, exact: true);
+            r.GpuPower = Pick(gpu, SensorType.Power, GpuPowers, exact: true);
+            r.GpuClock = Pick(gpu, SensorType.Clock, GpuClocks, exact: true);
+            r.GpuHotspot = Pick(gpu, SensorType.Temperature, GpuHotspots);
+            r.GpuVram = Pick(gpu, SensorType.SmallData, GpuMemory);
+            r.GpuFan = Pick(gpu, SensorType.Control, GpuFans) ?? Pick(gpu, SensorType.Load, GpuFans);
 
-            foreach (IHardware gpu in _gpus)
-            {
-                if (r.GpuTemp == null) r.GpuTemp = PickTemp(gpu, "GPU");
-                if (r.GpuLoad == null) r.GpuLoad = PickLoad(gpu, "GPU");
-                if (r.GpuPower == null) r.GpuPower = PickPower(gpu, "GPU");
-                if (r.GpuHotspot == null) r.GpuHotspot = PickNamedTemp(gpu, "Hot Spot");
-                if (r.GpuClock == null) r.GpuClock = PickClock(gpu, "GPU");
-                if (r.GpuVram == null) r.GpuVram = PickSmallData(gpu, "GPU Memory Used");
-                if (r.GpuFan == null) r.GpuFan = PickLoad(gpu, "Fan", "Fan");
-                if (r.GpuTemp.HasValue && r.GpuLoad.HasValue && r.GpuPower.HasValue
-                    && r.GpuHotspot.HasValue && r.GpuClock.HasValue && r.GpuVram.HasValue) break;
-            }
-
+            if (r.Warn != null) return r;
             if (!r.HasAny)
             {
                 r.Warn = App.IsAdmin()
@@ -277,7 +256,7 @@ namespace StatsOSD
                 RefreshHardware(hw);
         }
 
-        private void RefreshHardware(IHardware hw)
+        private static void RefreshHardware(IHardware hw)
         {
             hw.Update();
             foreach (IHardware sub in hw.SubHardware)
@@ -286,138 +265,90 @@ namespace StatsOSD
 
         // ---------- 选择逻辑 ----------
 
-        private static double? PickTemp(IHardware hw, string kind)
-        {
-            List<ISensor> temps = hw.Sensors
-                .Where(s => s.SensorType == SensorType.Temperature && s.Value.HasValue)
-                .ToList();
-            if (temps.Count == 0) return null;
+        private static readonly string[] CpuTemps = { "Package", "Tctl", "Average", "Core Max" };
+        private static readonly string[] CpuPowers = { "Package", "Total", "Cores" };
+        private static readonly string[] CpuClocks = { "CPU Core", "Cores", "Core #", "Core" };
+        private static readonly string[] CpuLoads = { "Total", "Max", "Core" };
+        private static readonly string[] GpuTemps = { "GPU Core", "GPU", "GPU Temperature" };
+        private static readonly string[] GpuLoads = { "GPU Core", "GPU", "D3D 3D", "Core" };
+        private static readonly string[] GpuPowers = { "GPU Board Power", "GPU Power", "GPU Package", "GPU PPT", "GPU", "Total", "GPU Core" };
+        private static readonly string[] GpuClocks = { "GPU Core", "GPU", "Core" };
+        private static readonly string[] GpuHotspots = { "Hot Spot", "Hotspot" };
+        private static readonly string[] GpuMemory = { "GPU Memory Used", "D3D Dedicated Memory Used" };
+        private static readonly string[] GpuFans = { "GPU Fan", "Fan" };
 
-            if (kind == "CPU")
+        private static double? HottestCpuTemperature(ISensor[] sensors)
+        {
+            double? core = null, any = null;
+            foreach (ISensor sensor in sensors)
             {
-                foreach (string pri in new[] { "Package", "Tctl", "Average", "Core Max" })
-                {
-                    ISensor hit = temps.FirstOrDefault(s => s.Name.Contains(pri, StringComparison.OrdinalIgnoreCase));
-                    if (hit != null) return hit.Value;
-                }
-                // Intel：无 Package 时取最高核心温度
-                var cores = temps.Where(s => s.Name.StartsWith("Core", StringComparison.OrdinalIgnoreCase)
-                                             && !s.Name.Contains("Max", StringComparison.OrdinalIgnoreCase)
-                                             && !s.Name.Contains("Average", StringComparison.OrdinalIgnoreCase)).ToList();
-                if (cores.Count > 0) return cores.Max(s => s.Value.Value);
-                return temps.Max(s => s.Value.Value);
+                if (sensor.SensorType != SensorType.Temperature || sensor.Value is not float value || !float.IsFinite(value))
+                    continue;
+                any = Math.Max(any ?? value, value);
+                if (sensor.Name.StartsWith("Core", StringComparison.OrdinalIgnoreCase))
+                    core = Math.Max(core ?? value, value);
             }
-            else
-            {
-                foreach (string pri in new[] { "GPU Core", "GPU" })
-                {
-                    ISensor hit = temps.FirstOrDefault(s => s.Name.Contains(pri, StringComparison.OrdinalIgnoreCase));
-                    if (hit != null) return hit.Value;
-                }
-                return temps.Max(s => s.Value.Value);
-            }
+            return core ?? any;
         }
 
-        private static double? PickPower(IHardware hw, string kind)
+        private static ISensor[] ReadDevice(IHardware device, Sample sample)
         {
-            List<ISensor> powers = hw.Sensors
-                .Where(s => s.SensorType == SensorType.Power && s.Value.HasValue)
-                .ToList();
-            if (powers.Count == 0) return null;
-
-            string[] names = kind == "CPU"
-                ? new[] { "Package", "CPU Package", "Total", "Cores" }
-                : new[] { "GPU Power", "GPU", "Package", "Total" };
-
-            foreach (string pri in names)
-            {
-                ISensor hit = powers.FirstOrDefault(s => s.Name.Contains(pri, StringComparison.OrdinalIgnoreCase));
-                if (hit != null) return hit.Value;
-            }
-            return powers.Max(s => s.Value.Value);
-        }
-
-        /// <summary>按名称取温度（如 GPU "Hot Spot"）</summary>
-        private static double? PickNamedTemp(IHardware hw, string namePart)
-        {
-            ISensor hit = hw.Sensors.FirstOrDefault(s =>
-                s.SensorType == SensorType.Temperature && s.Value.HasValue &&
-                s.Name.IndexOf(namePart, StringComparison.OrdinalIgnoreCase) >= 0);
-            return hit?.Value;
-        }
-
-        /// <summary>取频率（MHz）：CPU 优先 "CPU Core"/"Core #"，GPU 优先 "GPU Core"</summary>
-        private static double? PickClock(IHardware hw, string kind)
-        {
-            List<ISensor> clocks = hw.Sensors
-                .Where(s => s.SensorType == SensorType.Clock && s.Value.HasValue)
-                .ToList();
-            if (clocks.Count == 0) return null;
-
-            string[] names = kind == "CPU"
-                ? new[] { "CPU Core", "Cores", "Core #", "Core" }
-                : new[] { "GPU Core", "GPU", "Core" };
-
-            foreach (string pri in names)
-            {
-                ISensor hit = clocks.FirstOrDefault(s => s.Name.IndexOf(pri, StringComparison.OrdinalIgnoreCase) >= 0);
-                if (hit != null) return hit.Value;
-            }
-            return clocks.Max(s => s.Value.Value);
-        }
-
-        /// <summary>按名称取 SmallData（如显存占用 "GPU Memory Used"，单位 MB）</summary>
-        private static double? PickSmallData(IHardware hw, string namePart)
-        {
-            ISensor hit = hw.Sensors.FirstOrDefault(s =>
-                s.SensorType == SensorType.SmallData && s.Value.HasValue &&
-                s.Name.IndexOf(namePart, StringComparison.OrdinalIgnoreCase) >= 0);
-            return hit?.Value;
-        }
-
-        /// <summary>按名称取占用率（如 GPU 风扇 "GPU Fan"）</summary>
-        private static double? PickLoad(IHardware hw, string kind, string namePart)
-        {
-            ISensor hit = hw.Sensors.FirstOrDefault(s =>
-                s.SensorType == SensorType.Load && s.Value.HasValue &&
-                s.Name.IndexOf(namePart, StringComparison.OrdinalIgnoreCase) >= 0);
-            return hit?.Value;
-        }
-
-        // ---------- 内存（Win32 API，比走 LHM 更快更准） ----------
-
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private class MEMORYSTATUSEX
-        {
-            public uint dwLength = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(MEMORYSTATUSEX));
-            public uint dwMemoryLoad;
-            public ulong ullTotalPhys;
-            public ulong ullAvailPhys;
-            public ulong ullTotalPageFile;
-            public ulong ullAvailPageFile;
-            public ulong ullTotalVirtual;
-            public ulong ullAvailVirtual;
-            public ulong ullAvailExtendedVirtual;
-        }
-
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GlobalMemoryStatusEx(MEMORYSTATUSEX lpBuffer);
-
-        /// <summary>返回 [占用百分比, 已用 GB, 总量 GB]</summary>
-        private static double?[] ReadMemory()
-        {
+            if (device == null) return Array.Empty<ISensor>();
             try
             {
-                var st = new MEMORYSTATUSEX();
-                if (!GlobalMemoryStatusEx(st)) return new double?[] { null, null, null };
-                double totalGb = st.ullTotalPhys / 1024.0 / 1024.0 / 1024.0;
-                double usedGb = (st.ullTotalPhys - st.ullAvailPhys) / 1024.0 / 1024.0 / 1024.0;
-                return new double?[] { st.dwMemoryLoad, Math.Round(usedGb, 1), Math.Round(totalGb, 1) };
+                RefreshHardware(device);
+                return device.Sensors;
             }
-            catch
+            catch (Exception ex)
             {
-                return new double?[] { null, null, null };
+                sample.Warn ??= device.Name + " 读取失败：" + ex.Message;
+                return Array.Empty<ISensor>();
             }
+        }
+
+        // Read the device's current sensor snapshot once per tick. Sensors may appear after startup.
+        private static double? Pick(ISensor[] sensors, SensorType type, string[] priorities,
+                                    bool exact = false, bool maximumFallback = false)
+        {
+            double? best = null, maximum = null;
+            int rank = priorities.Length;
+            foreach (ISensor sensor in sensors)
+            {
+                if (sensor.SensorType != type || sensor.Value is not float value || !float.IsFinite(value)) continue;
+                if (maximumFallback && (!maximum.HasValue || value > maximum.Value)) maximum = value;
+                for (int i = 0; i < rank; i++)
+                {
+                    bool matches = exact ? sensor.Name.Equals(priorities[i], StringComparison.OrdinalIgnoreCase)
+                                         : sensor.Name.Contains(priorities[i], StringComparison.OrdinalIgnoreCase);
+                    if (!matches) continue;
+                    if (i == 0) return value;
+                    rank = i;
+                    best = value;
+                    break;
+                }
+            }
+            return best ?? maximum;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MEMORYSTATUSEX
+        {
+            public uint dwLength, dwMemoryLoad;
+            public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile;
+            public ulong ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX status);
+
+        private static void ReadMemory(Sample sample)
+        {
+            var status = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+            if (!GlobalMemoryStatusEx(ref status)) return;
+            const double bytesPerGiB = 1024.0 * 1024 * 1024;
+            sample.MemPercent = status.dwMemoryLoad;
+            sample.MemUsedGb = Math.Round((status.ullTotalPhys - status.ullAvailPhys) / bytesPerGiB, 1);
+            sample.MemTotalGb = Math.Round(status.ullTotalPhys / bytesPerGiB, 1);
         }
 
         /// <summary>导出全部硬件与传感器（排查"有没有功耗/每核心数据"用）</summary>
@@ -443,32 +374,12 @@ namespace StatsOSD
             foreach (IHardware sub in hw.SubHardware) DumpHardware(sub, depth + 1, sb);
         }
 
-        private static double? PickLoad(IHardware hw, string kind)
-        {
-            List<ISensor> loads = hw.Sensors
-                .Where(s => s.SensorType == SensorType.Load && s.Value.HasValue)
-                .ToList();
-            if (loads.Count == 0) return null;
-
-            string[] names = kind == "CPU"
-                ? new[] { "Total", "Max", "Core" }
-                : new[] { "GPU Core", "GPU", "Core" };
-
-            foreach (string pri in names)
-            {
-                ISensor hit = loads.FirstOrDefault(s => s.Name.Contains(pri, StringComparison.OrdinalIgnoreCase));
-                if (hit != null) return hit.Value;
-            }
-            return loads.Max(s => s.Value.Value);
-        }
-
         public void Close()
         {
             _opened = false;
             try { _computer?.Close(); } catch (Exception ex) { App.Log("close error: " + ex.Message); }
             _computer = null;
-            _cpus.Clear();
-            _gpus.Clear();
+            _cpu = _gpu = null;
             CpuVendor = GpuVendor = CpuName = GpuName = MemType = "";
         }
     }

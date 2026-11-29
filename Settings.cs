@@ -11,6 +11,7 @@ namespace StatsOSD
         public bool ClickThrough { get; set; } = true;
         public bool ShowDesktopOverlay { get; set; } = true;
         public bool ShowTaskbarReadings { get; set; }
+        public bool TaskbarDetailed { get; set; }
         public int BackgroundAlpha { get; set; } = 50; // 0-100：色块不透明度（%）；新安装默认 50%
         public bool ForceTopmost { get; set; } = false; // 强制顶层：定时重新抢占 Z 序
         public string PositionMode { get; set; } = "corner"; // corner=贴角 | free=自由位置
@@ -56,7 +57,18 @@ namespace StatsOSD
                     using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                     using var reader = new StreamReader(stream);
                     var s = JsonSerializer.Deserialize<Settings>(reader.ReadToEnd());
-                    if (s != null) return s;
+                    if (s != null)
+                    {
+                        // Match the renderer's fallbacks so the menu and saved values agree.
+                        if (s.Corner is < 0 or > 3) s.Corner = 3;
+                        s.BackgroundAlpha = Math.Clamp(s.BackgroundAlpha, 0, 100);
+                        string preset = s.LayoutPreset?.ToLowerInvariant();
+                        s.LayoutPreset = preset is "mini" or "detailed" ? preset : "standard";
+                        // WPF FormattedText accepts at most 35,791 DIPs. Keep custom scales
+                        // that fit the 19-DIP base, including sizes between menu presets.
+                        if (!(s.FontScale > 0 && 19 * s.FontScale <= 35791)) s.FontScale = 1.0;
+                        return s;
+                    }
                 }
             }
             catch (Exception ex)
