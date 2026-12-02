@@ -13,7 +13,7 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
 
-    <Version>1.4.0</Version>
+    <Version>1.5.0</Version>
     <Product>StatsOSD</Product>
     <Company>Alooshy0827</Company>
     <Copyright>Copyright (C) 2026 Alooshy0827. All rights reserved.</Copyright>

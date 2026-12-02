@@ -26,7 +26,6 @@ namespace StatsOSD
         private string _lastWarn = "<init>";
         private bool _sawData;
         private bool _demo;
-        private BgAlphaWindow _bgWin;
 
         // 后台采样：采样跑在独立线程，界面只读缓存 —— 底层驱动卡住时界面不会跟着冻结
         private System.Threading.Timer _sampler;
@@ -47,8 +46,6 @@ namespace StatsOSD
         private System.Threading.Mutex _singleInstance;
 
         private WF.ToolStripMenuItem _miVisible;
-        private WF.ToolStripMenuItem _miDrag;
-        private WF.ToolStripMenuItem _miOpacity;
         private WF.ToolStripMenuItem _miFreePosition;
         private WF.ToolStripMenuItem _miPassthru;
         private WF.ToolStripMenuItem _miTopmost;
@@ -59,8 +56,7 @@ namespace StatsOSD
         private WF.ToolStripMenuItem _miHorizontalGroups;
         private WF.ToolStripMenuItem _miVerticalGroups;
         private WF.ToolStripMenuItem _miTaskbarCompact, _miTaskbarDetailed;
-        private readonly WF.ToolStripMenuItem[] _miFont = new WF.ToolStripMenuItem[4];
-        private WF.ToolStripMenuItem _miOutline;
+        private WF.ToolStripMenuItem _miDisplays;
         private readonly WF.ToolStripMenuItem[] _miIconPlace = new WF.ToolStripMenuItem[2];
         private static readonly string[] LayoutIds = { "mini", "standard", "detailed" };
         private static readonly double[] FontScales = { 0.85, 1.0, 1.2, 1.4 };
@@ -107,16 +103,16 @@ namespace StatsOSD
             if (!toolMode) _ = UpdateSystemMenuAsync(syncStartup: true);
 
             _overlay = new OverlayWindow();
-            ApplyTextSettings();
+            _overlay.ApplyConfig(_cfg);
+            _taskbarReadings.ApplyAppearance(_overlay);
             _overlay.DoubleClicked = OpenTaskManager;
             _overlay.SetPassthrough(_cfg.ClickThrough);
-            SetBackgroundAlpha(_cfg.BackgroundAlpha);
             _taskbarReadings.SetDetailed(_cfg.TaskbarDetailed, _overlay);
+            _taskbarReadings.SetDisplay(_cfg.TaskbarDisplay);
             _taskbarReadings.SetEnabled(_cfg.ShowTaskbarReadings);
             _overlay.IsVisibleChanged += (s, a) =>
             {
                 _miVisible.Checked = _overlay.IsVisible;
-                _miDrag.Enabled = _overlay.IsVisible;
                 _miFreePosition.Enabled = _overlay.IsVisible;
             };
             if (_cfg.ShowDesktopOverlay || ParseArg(e.Args, "--shot") != null)
@@ -295,7 +291,13 @@ namespace StatsOSD
 
         private void OnDisplayChanged(object sender, EventArgs e)
         {
-            if (!_stopping) Dispatcher.InvokeAsync(() => { if (!_stopping) _overlay?.ApplyCorner(); });
+            if (!_stopping) Dispatcher.InvokeAsync(() =>
+            {
+                if (_stopping) return;
+                _overlay?.ApplyCorner();
+                _taskbarReadings?.RefreshDisplays();
+                if (_miDisplays?.DropDown.Visible == true) RefreshDisplayMenu();
+            });
         }
 
         /// <summary>系统睡眠/休眠期间采样本就不会进行，恢复时重置时间戳，避免看门狗误报"传感器无响应"</summary>
@@ -309,6 +311,7 @@ namespace StatsOSD
                 _stallLogged = false;
                 Log("system resumed from sleep (watchdog timer reset)");
                 _overlay?.ApplyCorner();
+                _taskbarReadings?.RefreshDisplays();
             });
         }
 
@@ -325,7 +328,7 @@ namespace StatsOSD
                     string cpuF = cpuV ?? _sensors.CpuVendor;
                     string gpuF = gpuV ?? _sensors.GpuVendor;
                     _overlay.SetVendors(cpuF, gpuF);
-                    _taskbarReadings.SetBackgrounds(_overlay.GetGroupBackground);
+                    _taskbarReadings.SetBackgrounds(_overlay.GetTaskbarGroupBackground);
                     _overlay.SetModels(
                         Sensors.ShortModel(_demo ? DemoModel(cpuF) : _sensors.CpuName, false),
                         Sensors.ShortModel(_demo ? DemoModel(gpuF) : _sensors.GpuName, true),
@@ -421,21 +424,13 @@ namespace StatsOSD
                 _taskbarReadings.SetEnabled(_cfg.ShowTaskbarReadings);
                 _cfg.Save();
             }, _cfg.ShowTaskbarReadings);
-            _miDrag = Add(menu.Items, "拖动调整位置", (s, e) => StartDragMode());
-            _miDrag.Enabled = _cfg.ShowDesktopOverlay;
             menu.Items.Add(new WF.ToolStripSeparator());
 
             BuildDesktopMenu(Add(menu.Items, "悬浮窗设置"));
-            var taskbarLayout = Add(menu.Items, "任务栏布局");
-            _miTaskbarCompact = AddChoice(taskbarLayout, "简洁", (s, e) => SetTaskbarLayout(false));
-            _miTaskbarCompact.ToolTipText = "显示 CPU、GPU 温度和内存占用率";
-            _miTaskbarDetailed = AddChoice(taskbarLayout, "详细", (s, e) => SetTaskbarLayout(true));
-            _miTaskbarDetailed.ToolTipText = "CPU 和 GPU 按相同指标对齐，内存单独显示";
-            SyncTaskbarLayoutChecks();
+            BuildTaskbarMenu(Add(menu.Items, "任务栏设置"));
             var metrics = Add(menu.Items, "共用指标");
             metrics.ToolTipText = "用于悬浮窗和详细任务栏布局";
             BuildMetricsMenu(metrics);
-            BuildAppearanceMenu(Add(menu.Items, "共用外观"));
 
             menu.Items.Add(new WF.ToolStripSeparator());
             var system = Add(menu.Items, "启动与托盘");
@@ -476,7 +471,7 @@ namespace StatsOSD
             else SetAutoStartCheck(null, "等待读取系统状态");
             SyncCornerChecks();
             SyncMetricChecks();
-            SyncLayoutFontChecks();
+            SyncDesktopLayoutChecks();
 
             // 菜单结构自检：--menu <文件> 导出菜单树
             if (!string.IsNullOrEmpty(_menuDumpPath))
@@ -526,6 +521,8 @@ namespace StatsOSD
             _miHorizontalGroups = AddChoice(direction, "横向排列", (s, e) => SetGroupDirection(true));
             _miVerticalGroups = AddChoice(direction, "竖向排列", (s, e) => SetGroupDirection(false));
 
+            BuildAppearanceMenu(Add(items, "外观"), "悬浮窗", _cfg.DesktopAppearance,
+                () => _overlay.ApplyConfig(_cfg), () => _overlay.SetBackgroundAlpha(_cfg.DesktopAppearance.BackgroundAlpha));
             var position = Add(items, "停靠位置");
             string[] corners = { "左上角", "右上角", "左下角", "右下角" };
             for (int i = 0; i < corners.Length; i++)
@@ -533,37 +530,112 @@ namespace StatsOSD
                 int index = i;
                 _miCorner[i] = AddChoice(position, corners[i], (s, e) => SetCorner(index));
             }
-            _miFreePosition = AddChoice(position, "自由位置", (s, e) => StartDragMode());
+            _miFreePosition = AddChoice(position, "自由位置（拖动调整）", (s, e) => StartDragMode());
             _miFreePosition.ToolTipText = "拖动桌面面板并松开以保存位置";
-            _miFreePosition.Enabled = _miDrag.Enabled;
+            _miFreePosition.Enabled = _cfg.ShowDesktopOverlay;
             _miPassthru = AddToggle(items, "鼠标穿透", (s, e) => TogglePassthrough(), _cfg.ClickThrough);
             _miTopmost = AddToggle(items, "强制置顶", (s, e) => ToggleForceTopmost(), _cfg.ForceTopmost);
         }
 
-        private void BuildAppearanceMenu(WF.ToolStripMenuItem appearance)
+        private void BuildTaskbarMenu(WF.ToolStripMenuItem taskbar)
+        {
+            var items = taskbar.DropDownItems;
+            var layout = Add(items, "布局");
+            _miTaskbarCompact = AddChoice(layout, "简洁", (s, e) => SetTaskbarLayout(false));
+            _miTaskbarCompact.ToolTipText = "显示 CPU、GPU 温度和内存占用率";
+            _miTaskbarDetailed = AddChoice(layout, "详细", (s, e) => SetTaskbarLayout(true));
+            _miTaskbarDetailed.ToolTipText = "CPU 和 GPU 按相同指标对齐，内存单独显示";
+            SyncTaskbarLayoutChecks();
+            BuildAppearanceMenu(Add(items, "外观"), "任务栏", _cfg.TaskbarAppearance,
+                () => _taskbarReadings.ApplyAppearance(_overlay),
+                () => _taskbarReadings.SetBackgrounds(_overlay.GetTaskbarGroupBackground));
+            _miDisplays = Add(items, "显示器");
+            RefreshDisplayMenu();
+            _miDisplays.DropDownOpening += (s, e) => RefreshDisplayMenu();
+        }
+
+        private void RefreshDisplayMenu()
+        {
+            var items = _miDisplays.DropDownItems;
+            while (items.Count > 0) items[items.Count - 1].Dispose();
+            var displays = TaskbarDisplays.List();
+            var selected = displays.FirstOrDefault(d => d.Matches(_cfg.TaskbarDisplay));
+            void AddDisplay(string label, string id, bool isSelected)
+            {
+                var item = AddChoice(_miDisplays, label, (s, e) =>
+                {
+                    _cfg.TaskbarDisplay = id;
+                    _taskbarReadings.SetDisplay(id);
+                    _cfg.Save();
+                    foreach (WF.ToolStripItem sibling in items)
+                        if (sibling is WF.ToolStripMenuItem choice) choice.Checked = ReferenceEquals(choice, s);
+                });
+                item.Checked = isSelected;
+            }
+            bool followPrimary = string.IsNullOrEmpty(_cfg.TaskbarDisplay);
+            AddDisplay("跟随主显示器", "", followPrimary);
+            foreach (var display in displays)
+            {
+                string suffix = display.IsPrimary ? "（主屏）" : display.HasTaskbar ? "" : "（未启用任务栏，暂用主屏）";
+                AddDisplay(display.Label + suffix, display.Id, display == selected);
+            }
+            if (!followPrimary && selected == null)
+            {
+                var missing = AddChoice(_miDisplays, "所选显示器已断开（暂用主屏）", null);
+                missing.Checked = true;
+                missing.Enabled = false;
+            }
+        }
+
+        private void BuildAppearanceMenu(WF.ToolStripMenuItem appearance, string target, PanelAppearance style,
+            Action applyText, Action applyBackground)
         {
             var items = appearance.DropDownItems;
             var size = Add(items, "字体大小");
-            string[] names = { "小", "中", "大", "特大" };
-            for (int i = 0; i < names.Length; i++)
+            void AddSize(string name, double scale)
             {
-                double scale = FontScales[i];
-                _miFont[i] = AddChoice(size, names[i], (s, e) => SetFontScale(scale));
+                var option = AddChoice(size, name, (s, e) =>
+                {
+                    style.FontScale = scale;
+                    foreach (WF.ToolStripMenuItem choice in size.DropDownItems)
+                        choice.Checked = ReferenceEquals(choice, s);
+                    applyText();
+                    _cfg.Save();
+                });
+                option.Checked = style.FontScale == scale;
             }
+            string[] names = { "小", "中", "大", "特大" };
+            for (int i = 0; i < names.Length; i++) AddSize(names[i], FontScales[i]);
+            if (!FontScales.Contains(style.FontScale)) AddSize($"自定义（{style.FontScale:0.##%}）", style.FontScale);
             AddToggle(items, "粗体文本", (s, e) =>
             {
-                _cfg.TextBold = ((WF.ToolStripMenuItem)s).Checked;
+                style.TextBold = ((WF.ToolStripMenuItem)s).Checked;
+                applyText();
                 _cfg.Save();
-                ApplyTextSettings();
-            }, _cfg.TextBold);
-            _miOutline = AddToggle(items, "字体描边", (s, e) => ToggleOutline(), _cfg.TextOutline);
-            _miOpacity = Add(items, "", (s, e) => OpenBgWindow());
-            UpdateAlphaMenuText(_cfg.BackgroundAlpha);
-        }
+            }, style.TextBold);
+            AddToggle(items, "字体描边", (s, e) =>
+            {
+                style.TextOutline = ((WF.ToolStripMenuItem)s).Checked;
+                applyText();
+                _cfg.Save();
+            }, style.TextOutline);
 
-        private void UpdateAlphaMenuText(int percent)
-        {
-            _miOpacity.Text = $"背景不透明度（{Math.Clamp(percent, 0, 100)}%）…";
+            BgAlphaWindow editor = null;
+            string AlphaLabel() => $"背景不透明度（{style.BackgroundAlpha}%）…";
+            var opacity = Add(items, AlphaLabel());
+            opacity.Click += (s, e) =>
+            {
+                if (editor != null) { editor.Activate(); return; }
+                editor = new BgAlphaWindow(target, style.BackgroundAlpha, percent =>
+                {
+                    style.BackgroundAlpha = percent;
+                    opacity.Text = AlphaLabel();
+                    applyBackground();
+                }, _cfg.Save);
+                try { editor.Icon = LoadAppIconSource(); } catch { }
+                editor.Closed += (_, _) => editor = null;
+                editor.Show();
+            };
         }
 
         private static void DumpMenuItem(WF.ToolStripItem it, int depth, System.Text.StringBuilder sb)
@@ -603,14 +675,12 @@ namespace StatsOSD
             }
         }
 
-        private void SyncLayoutFontChecks()
+        private void SyncDesktopLayoutChecks()
         {
             string preset = (_cfg.LayoutPreset ?? "standard").ToLowerInvariant();
             for (int i = 0; i < LayoutIds.Length; i++) _miLayout[i].Checked = preset == LayoutIds[i];
             _miHorizontalGroups.Checked = _cfg.ArrangeGroupsHorizontally;
             _miVerticalGroups.Checked = !_miHorizontalGroups.Checked;
-
-            for (int i = 0; i < FontScales.Length; i++) _miFont[i].Checked = Math.Abs(_cfg.FontScale - FontScales[i]) < 0.01;
         }
 
         private void ToggleMetric(WF.ToolStripMenuItem item)
@@ -667,31 +737,8 @@ namespace StatsOSD
         {
             _cfg.Save();
             _overlay.ApplyConfig(_cfg);
-            SyncLayoutFontChecks();
+            SyncDesktopLayoutChecks();
             Log("layout -> " + _cfg.LayoutPreset + ", horizontal groups=" + _cfg.ArrangeGroupsHorizontally);
-        }
-
-        private void SetFontScale(double scale)
-        {
-            _cfg.FontScale = scale;
-            _cfg.Save();
-            ApplyTextSettings();
-            SyncLayoutFontChecks();
-            Log("font scale -> " + scale);
-        }
-
-        private void ToggleOutline()
-        {
-            _cfg.TextOutline = _miOutline.Checked;
-            _cfg.Save();
-            ApplyTextSettings();
-            Log("text outline -> " + _cfg.TextOutline);
-        }
-
-        private void ApplyTextSettings()
-        {
-            _overlay.ApplyConfig(_cfg);
-            _taskbarReadings.SetTypography(_overlay);
         }
 
         private static WF.ToolStripMenuItem Add(WF.ToolStripItemCollection items, string text, EventHandler handler = null)
@@ -916,7 +963,11 @@ namespace StatsOSD
             _cfg.PositionMode = "corner";
             _cfg.Corner = k;
             _cfg.Save();
-            if (_overlay != null) _overlay.CornerIndex = k;
+            if (_overlay != null)
+            {
+                _overlay.SetDragMode(false);
+                _overlay.CornerIndex = k;
+            }
             SyncCornerChecks();
         }
 
@@ -935,26 +986,6 @@ namespace StatsOSD
         }
 
         private void ToggleAutoStart() => _ = UpdateSystemMenuAsync(autoStart: _miAutoStart.Checked);
-
-        private void SetBackgroundAlpha(int percent)
-        {
-            UpdateAlphaMenuText(percent);
-            _overlay.SetBackgroundAlpha(percent);
-            _taskbarReadings.SetBackgrounds(_overlay.GetGroupBackground);
-        }
-
-        private void OpenBgWindow()
-        {
-            if (_bgWin != null)
-            {
-                try { _bgWin.Activate(); } catch { }
-                return;
-            }
-            _bgWin = new BgAlphaWindow(_cfg, SetBackgroundAlpha);
-            try { _bgWin.Icon = LoadAppIconSource(); } catch { }
-            _bgWin.Closed += (s, e) => _bgWin = null;
-            _bgWin.Show();
-        }
 
         private void RestartAsAdmin()
         {

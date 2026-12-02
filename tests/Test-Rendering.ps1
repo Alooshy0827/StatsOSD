@@ -95,14 +95,17 @@ try {
     Assert-True (@($sizes | Select-Object -Unique).Count -eq 1) 'Taskbar size changed with digit count'
     $rows = $osd.FindName('RowsPanel')
     Assert-True ($rows.Children.Count -eq 0) 'Hidden desktop metric groups were built'
-    $cfg.TextBold = $true
-    $osd.ApplyConfig($cfg)
+    $cfg.TaskbarAppearance.TextBold = $true
+    $tableType.GetMethod('ApplySettings', $flags).Invoke($table, @())
     Assert-True ($rows.Children.Count -eq 0) 'Changing taskbar typography built desktop groups'
     $boldValues = @(Get-Readings $hostPanel | Where-Object FontWeight -eq ([Windows.FontWeights]::Bold))
-    Assert-True ($boldValues.Count -gt 0) 'Hidden desktop did not propagate taskbar typography'
+    Assert-True ($boldValues.Count -gt 0) 'Taskbar typography did not update'
     $osd.SaveSnapshot($snapshot)
     Assert-True ((Get-Item -LiteralPath $snapshot).Length -gt 100 -and $rows.Children.Count -eq 3) 'First desktop snapshot missing'
     Assert-True (!$osd.IsVisible -and @(Get-Readings $rows | Where-Object Text -eq '9').Count -gt 0) 'Offscreen snapshot missed the latest readings'
+    $desktopValues = @(Get-Readings $rows | Where-Object Text -eq '9')
+    Assert-True ($desktopValues.Count -gt 0 -and
+        @($desktopValues | Where-Object FontWeight -ne ([Windows.FontWeights]::Normal)).Count -eq 0) 'Taskbar font weight leaked into desktop'
     Write-Output 'PASS live taskbar readings, fixed width, hidden settings and first desktop snapshot'
 }
 finally {

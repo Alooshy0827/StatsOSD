@@ -1,0 +1,212 @@
+// Compiled by Test-SettingsMenu.ps1 as the entry point in its isolated copy.
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using StatsOSD;
+using WF = System.Windows.Forms;
+
+internal static class SettingsMenuProbe
+{
+    private const string MissingMonitor = @"\\?\DISPLAY#STATSOSD_QA_DISCONNECTED";
+    private static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "StatsOSD", "settings.json");
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        var actualPath = typeof(Settings).GetProperty("FilePath", BindingFlags.Static | BindingFlags.NonPublic);
+        Require(Equals(actualPath?.GetValue(null), ConfigPath), "Refusing to use a non-isolated profile");
+        Require(args.Length == 2 && args[0] == "--demo", "The menu test requires demo mode");
+        Environment.SetEnvironmentVariable("TMP", AppContext.BaseDirectory);
+        Environment.SetEnvironmentVariable("TEMP", AppContext.BaseDirectory);
+        bool legacy = args[1] == "legacy";
+        if (legacy)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath));
+            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new {
+                ShowDesktopOverlay = false, ShowTaskbarReadings = false,
+                FontScale = 1.0, FontFamily = "Consolas", TextBold = true,
+                TextOutline = false, BackgroundAlpha = 36,
+                Metrics = new[] { "cpu.temp", "gpu.temp", "mem.used" }
+            }));
+        }
+        else
+        {
+            Require(args[1] == "restart", "Unknown menu test phase");
+            var json = JsonNode.Parse(File.ReadAllText(ConfigPath)).AsObject();
+            // Only the display is altered between real app processes.
+            json["TaskbarDisplay"] = MissingMonitor;
+            File.WriteAllText(ConfigPath, json.ToJsonString());
+        }
+
+        var app = new App();
+        app.InitializeComponent();
+        int status = 2;
+        app.Startup += (_, _) => app.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+        {
+            try { Check(app, legacy); status = 0; }
+            catch (Exception error) { Console.Error.WriteLine(error); status = 1; }
+            finally { app.Shutdown(status); }
+        }));
+        app.Run();
+        return status;
+    }
+
+    private static void Check(App app, bool legacy)
+    {
+        var menu = Field<WF.NotifyIcon>(app, "_tray").ContextMenuStrip;
+        var cfg = Field<Settings>(app, "_cfg");
+        var overlay = Field<OverlayWindow>(app, "_overlay");
+        var items = menu.Items.OfType<WF.ToolStripMenuItem>().ToArray();
+        Require(items.Select(i => i.Text).SequenceEqual(new[] {
+            "显示为悬浮窗", "显示在任务栏", "悬浮窗设置", "任务栏设置", "共用指标", "启动与托盘", "工具", "退出 StatsOSD"
+        }), "Unexpected top-level settings menu: " + string.Join(" / ", items.Select(i => i.Text)));
+        var desktop = items[2];
+        var taskbar = items[3];
+        var desktopStyle = Child(desktop, "外观");
+        var taskbarStyle = Child(taskbar, "外观");
+        var drag = Entries(Child(desktop, "停靠位置")).Single(i => i.Text.StartsWith("自由位置"));
+        var sharedPower = Entries(Child(items[4], "CPU")).Single(i => Equals(i.Tag, "cpu.power"));
+        Require(!items[0].Checked && !items[1].Checked && !overlay.IsVisible && !drag.Enabled, "Hidden panel actions");
+        Require(desktopStyle.Enabled && taskbarStyle.Enabled && Child(taskbar, "显示器").Enabled, "Preselection while hidden");
+
+        if (legacy)
+        {
+            CheckStyle(desktopStyle, "中", true, false, 36);
+            CheckStyle(taskbarStyle, "中", true, false, 36);
+            Child(Child(desktopStyle, "字体大小"), "特大").PerformClick();
+            Child(desktopStyle, "粗体文本").PerformClick();
+            Child(desktopStyle, "字体描边").PerformClick();
+            CheckStyle(desktopStyle, "特大", false, true, 36);
+            CheckStyle(taskbarStyle, "中", true, false, 36);
+            Child(Child(taskbarStyle, "字体大小"), "小").PerformClick();
+            SetOpacity(app, desktopStyle, taskbarStyle);
+            sharedPower.PerformClick();
+            Require(sharedPower.Checked && cfg.Metrics.Contains("cpu.power"), "Shared metric failed to enable");
+            Child(Child(taskbar, "布局"), "详细").PerformClick();
+            Require(cfg.TaskbarDetailed && !cfg.ShowTaskbarReadings, "Layout preselection activated the taskbar");
+            items[0].PerformClick();
+            Require(items[0].Checked && overlay.IsVisible && drag.Enabled && !items[1].Checked, "Show desktop only");
+            drag.PerformClick();
+            Require(overlay.IsDragMode, "Free positioning did not enter drag mode");
+            var corner = Child(Child(desktop, "停靠位置"), "左上角");
+            corner.PerformClick();
+            Require(corner.Checked && !drag.Checked && !overlay.IsDragMode && cfg.Corner == 0,
+                "Choosing a fixed corner did not cancel pending free positioning");
+            items[1].PerformClick();
+            Require(items[1].Checked && cfg.ShowTaskbarReadings && overlay.IsVisible, "Show both panels");
+            items[0].PerformClick();
+            Require(!overlay.IsVisible && !drag.Enabled && items[1].Checked, "Hide desktop independently");
+            items[1].PerformClick();
+            Require(!cfg.ShowTaskbarReadings && !cfg.ShowDesktopOverlay, "Both displays can be hidden");
+        }
+        else
+        {
+            Require(sharedPower.Checked && cfg.Metrics.Contains("cpu.power"), "Shared metric lost on restart");
+            Require(cfg.TaskbarDetailed && Child(Child(taskbar, "布局"), "详细").Checked, "Lost taskbar layout on restart");
+        }
+        CheckStyle(desktopStyle, "特大", false, true, 17);
+        CheckStyle(taskbarStyle, "小", true, false, 81);
+        CheckDisplays(Child(taskbar, "显示器"), cfg, legacy);
+        Console.WriteLine(legacy ? "PASS migrated old settings and adjusted both panels separately"
+                                 : "PASS restored appearance, hidden panels, shared metric and offline display");
+    }
+
+    private static void SetOpacity(App app, WF.ToolStripMenuItem desktop, WF.ToolStripMenuItem taskbar)
+    {
+        AlphaItem(desktop).PerformClick();
+        var first = app.Windows.OfType<BgAlphaWindow>().Single();
+        Require(first.Title.Contains("悬浮窗"), "Opacity dialog needs its desktop target in its title");
+        AlphaItem(taskbar).PerformClick();
+        var second = app.Windows.OfType<BgAlphaWindow>().Single(w => w != first);
+        Require(second.Title.Contains("任务栏"), "Opacity dialog needs its taskbar target in its title");
+        AlphaItem(desktop).PerformClick();
+        Require(app.Windows.OfType<BgAlphaWindow>().Count() == 2, "Reopening an opacity dialog duplicated it");
+        ((Slider)first.FindName("Slider")).Value = 17;
+        CheckStyle(taskbar, "小", true, false, 36);
+        ((Slider)second.FindName("Slider")).Value = 81;
+        CheckStyle(desktop, "特大", false, true, 17);
+        second.Close();
+        first.Close();
+    }
+
+    private static void CheckDisplays(WF.ToolStripMenuItem menu, Settings cfg, bool legacy)
+    {
+        menu.ShowDropDown();
+        try
+        {
+            var options = Entries(menu);
+            var follow = options.Single(i => i.Text.Contains("跟随主显示器"));
+            var selected = options.Single(i => i.Checked);
+            if (legacy)
+            {
+                Require(selected == follow, "Default display should follow primary");
+                var device = options.First(i => i != follow && i.Enabled);
+                device.PerformClick();
+                Require(!string.IsNullOrEmpty(cfg.TaskbarDisplay), "Pinning the connected display was not saved");
+                Require(Settings.Load().TaskbarDisplay == cfg.TaskbarDisplay, "The selected monitor is not persisted");
+            }
+            else
+            {
+                Require(selected != follow && !selected.Enabled && cfg.TaskbarDisplay == MissingMonitor,
+                    "An unavailable preference must stay selected during temporary fallback");
+                Require(selected.Text.Contains("主") || selected.ToolTipText.Contains("主"),
+                    "Missing explanation of primary fallback");
+                var hosts = new TaskbarDisplays();
+                Require(hosts.Resolve(MissingMonitor) == TaskbarLayout.CurrentTaskbar(),
+                    "The disconnected display did not resolve to the primary taskbar");
+                follow.PerformClick();
+                Require(string.IsNullOrEmpty(Settings.Load().TaskbarDisplay), "Cannot clear the disconnected preference");
+            }
+        }
+        finally { menu.HideDropDown(); }
+        menu.ShowDropDown();
+        try
+        {
+            var checkedItem = Entries(menu).Single(i => i.Checked);
+            Require(checkedItem.Text.Contains("跟随主显示器") != legacy, "Incorrect monitor radio after selection");
+        }
+        finally { menu.HideDropDown(); }
+        if (!legacy)
+        {
+            // An earlier remote session may have supplied only a GDI device name.
+            var primary = TaskbarDisplays.List().Single(d => d.IsPrimary);
+            cfg.TaskbarDisplay = primary.DeviceName;
+            menu.ShowDropDown();
+            try
+            {
+                var device = Entries(menu).Single(i => i.Checked);
+                Require(device.Enabled && device.Text.Contains(primary.Label),
+                    "A connected monitor was shown as disconnected after its interface ID became available");
+            }
+            finally { menu.HideDropDown(); }
+        }
+    }
+
+    private static void CheckStyle(WF.ToolStripMenuItem menu, string size, bool bold, bool outline, int opacity)
+    {
+        var scales = Entries(Child(menu, "字体大小"));
+        Require(scales.Single(item => item.Checked).Text == size, "Incorrect size in " + menu.OwnerItem.Text);
+        Require(Child(menu, "粗体文本").Checked == bold && Child(menu, "字体描边").Checked == outline,
+            "Incorrect bold/outline in " + menu.OwnerItem.Text);
+        Require(AlphaItem(menu).Text.Contains($"{opacity}%"), "Incorrect opacity in " + menu.OwnerItem.Text);
+    }
+
+    private static WF.ToolStripMenuItem AlphaItem(WF.ToolStripMenuItem menu) =>
+        Entries(menu).Single(i => i.Text.StartsWith("背景不透明度"));
+    private static WF.ToolStripMenuItem[] Entries(WF.ToolStripMenuItem menu) =>
+        menu.DropDownItems.OfType<WF.ToolStripMenuItem>().ToArray();
+    private static WF.ToolStripMenuItem Child(WF.ToolStripMenuItem menu, string title) =>
+        Entries(menu).Single(i => i.Text == title);
+    private static T Field<T>(App app, string name) =>
+        (T)typeof(App).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(app);
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+}

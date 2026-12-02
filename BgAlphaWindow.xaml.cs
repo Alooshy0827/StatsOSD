@@ -7,27 +7,25 @@ namespace StatsOSD
 {
     public partial class BgAlphaWindow : Window
     {
-        private readonly Settings _cfg;
         private readonly Action<int> _liveApply;
         private readonly DispatcherTimer _saveTimer;
-        private bool _internal;
+        private bool _initializing = true;
 
-        public BgAlphaWindow(Settings cfg, Action<int> liveApply)
+        public BgAlphaWindow(string target, int initialPercent, Action<int> liveApply, Action save)
         {
             InitializeComponent();
-            _cfg = cfg;
+            Title = target + "背景不透明度";
             _liveApply = liveApply;
 
             _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
             _saveTimer.Tick += (s, e) =>
             {
                 _saveTimer.Stop();
-                _cfg.Save();
+                save();
             };
 
-            _internal = true;
-            Slider.Value = _cfg.BackgroundAlpha;
-            _internal = false;
+            Slider.Value = initialPercent;
+            _initializing = false;
             UpdateText();
 
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) Close(); };
@@ -35,18 +33,17 @@ namespace StatsOSD
             {
                 if (!_saveTimer.IsEnabled) return;
                 _saveTimer.Stop();
-                _cfg.Save();
+                save();
             };
         }
 
         private void OnValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
-            if (_internal) return;
+            if (_initializing) return;
             UpdateText();
             int percent = (int)Math.Round(Slider.Value);
-            if (_cfg.BackgroundAlpha == percent) return;
-            _cfg.BackgroundAlpha = percent;
-            _liveApply?.Invoke(percent);
+            if ((int)Math.Round(e.OldValue) == percent) return;
+            _liveApply(percent);
             _saveTimer.Stop();
             _saveTimer.Start();
         }

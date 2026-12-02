@@ -21,6 +21,8 @@ namespace StatsOSD
         private readonly StackPanel _detailGroups = new StackPanel { Orientation = Orientation.Horizontal };
         private readonly Viewbox _detailView;
         private readonly TaskbarChangeMonitor _changes;
+        private readonly TaskbarDisplays _displays = new();
+        private string _displayId = "";
         private OverlayWindow _detailSource;
         private TaskbarTable _cards;
         private TaskbarLayout.CardSizes? _cardSizes;
@@ -74,15 +76,17 @@ namespace StatsOSD
             _measureHost.Child = _panel;
         }
 
-        public void SetTypography(OverlayWindow osd)
+        public void ApplyAppearance(OverlayWindow osd)
         {
             for (int i = 0; i < _metrics.Length; i++)
             {
-                osd.StyleMetricText(_labels[i], label: true);
-                osd.StyleMetricText(_values[i], label: false, readingBrush: _values[i].TextBrush);
+                osd.StyleTaskbarMetricText(_labels[i], label: true);
+                osd.StyleTaskbarMetricText(_values[i], label: false, readingBrush: _values[i].TextBrush);
             }
-            if (_fontScale == osd.Scale) return;
-            _fontScale = osd.Scale;
+            SetBackgrounds(osd.GetTaskbarGroupBackground);
+            _cards?.ApplySettings();
+            if (_fontScale == osd.TaskbarAppearance.FontScale) return;
+            _fontScale = osd.TaskbarAppearance.FontScale;
             InvalidateCardSizes();
             if (_enabled && !_locating) RefreshPosition();
         }
@@ -91,6 +95,23 @@ namespace StatsOSD
         {
             foreach (Border block in _grid.Children)
                 block.Background = backgroundForGroup((string)block.Tag);
+            _cards?.RefreshBackgrounds();
+        }
+
+        public void SetDisplay(string id)
+        {
+            id ??= "";
+            if (string.Equals(_displayId, id, StringComparison.OrdinalIgnoreCase)) return;
+            _displayId = id;
+            RefreshDisplays();
+        }
+
+        public void RefreshDisplays()
+        {
+            _displays.Invalidate();
+            _generation++;
+            InvalidatePosition();
+            if (_enabled && !_locating) RefreshPosition();
         }
 
         public void SetEnabled(bool enabled)
@@ -197,9 +218,10 @@ namespace StatsOSD
             _locating = true;
             try
             {
-                var shell = TaskbarLayout.ReadShellBounds();
+                var shell = TaskbarLayout.ReadShellBounds(_displays.Resolve(_displayId));
                 if (_shell != shell)
                 {
+                    if (_host != IntPtr.Zero && _host != shell?.Host) ClosePanel();
                     _shell = shell;
                     _changes.Watch(shell?.Host ?? IntPtr.Zero);
                     InvalidatePosition();
@@ -213,6 +235,12 @@ namespace StatsOSD
                 bool vertical = shell.Value.Vertical;
                 if (_cards != null)
                 {
+                    if (_measureHost.Child != null)
+                    {
+                        // Before attaching the new HWND, measure text at the destination monitor's DPI.
+                        double scale = shell.Value.Dpi / 96.0;
+                        VisualTreeHelper.SetRootDpi(_measureHost, new DpiScale(scale, scale));
+                    }
                     _detailGroups.Orientation = vertical ? Orientation.Vertical : Orientation.Horizontal;
                     _cards.SetVertical(vertical);
                     generation = _generation;
@@ -237,12 +265,12 @@ namespace StatsOSD
                 do
                 {
                     _positionDirty = false;
-                    slot = await Task.Run(() => TaskbarLayout.Locate(fontScale, sizes));
+                    slot = await Task.Run(() => TaskbarLayout.LocateOn(shell.Value, fontScale, sizes));
                     if (!_enabled || generation != _generation) return;
                     attempts++;
                 } while (_positionDirty && attempts < 2);
                 // Don't commit a stale rectangle when buttons or the shell moved during the query.
-                if (_positionDirty || shell != TaskbarLayout.ReadShellBounds() ||
+                if (_positionDirty || shell != TaskbarLayout.ReadShellBounds(_displays.Resolve(_displayId)) ||
                     (slot != null && (slot.Host != shell.Value.Host || slot.Vertical != vertical)))
                 {
                     InvalidatePosition();

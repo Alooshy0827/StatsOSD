@@ -14,7 +14,7 @@ namespace StatsOSD
         private readonly List<OverlayWindow.Cell> _cells = new();
         private readonly List<Border> _backgrounds = new();
         private List<MetricDef> _metrics;
-        private (string Font, double Scale, FontWeight Weight, bool Outline) _appearance;
+        private (string Font, double Scale, bool Bold, bool Outline) _appearance;
         private bool _vertical;
         private Sample _sample;
         private OverlayWindow.Cell _memoryCell;
@@ -24,7 +24,7 @@ namespace StatsOSD
 
         internal event Action LayoutChanged;
         // The concept uses a 12 DIP reading and an 11 DIP heading at the default 120% setting.
-        private double Scale => _osd.Scale / 1.2;
+        private double Scale => _osd.TaskbarAppearance.FontScale / 1.2;
         internal double ReadingFontSize => 12 * Scale;
 
         internal TaskbarTable(OverlayWindow osd, Panel host)
@@ -43,10 +43,11 @@ namespace StatsOSD
             Rebuild();
         }
 
-        private void ApplySettings()
+        internal void ApplySettings()
         {
             var metrics = _osd.SelectedMetrics;
-            var appearance = (_osd.FontName, _osd.Scale, _osd.DisplayTextWeight, _osd.OutlineBrush != null);
+            var style = _osd.TaskbarAppearance;
+            var appearance = (style.FontFamily, style.FontScale, style.TextBold, style.TextOutline);
             if (_metrics != null && _metrics.SequenceEqual(metrics) && _appearance == appearance) return;
             _metrics = metrics;
             _appearance = appearance;
@@ -140,15 +141,15 @@ namespace StatsOSD
 
         private Border BackgroundFor(string group)
         {
-            var border = new Border { Tag = group, Background = _osd.GetGroupBackground(group) };
+            var border = new Border { Tag = group, Background = _osd.GetTaskbarGroupBackground(group) };
             _backgrounds.Add(border);
             return border;
         }
 
-        private void RefreshBackgrounds()
+        internal void RefreshBackgrounds()
         {
             foreach (var border in _backgrounds)
-                border.Background = _osd.GetGroupBackground((string)border.Tag);
+                border.Background = _osd.GetTaskbarGroupBackground((string)border.Tag);
         }
 
         private OutlinedText Heading(string group)
@@ -162,7 +163,7 @@ namespace StatsOSD
         private OutlinedText StyledText(bool label)
         {
             var text = new OutlinedText { VerticalAlignment = VerticalAlignment.Center };
-            _osd.StyleMetricText(text, label);
+            _osd.StyleTaskbarMetricText(text, label);
             text.FontSize = label ? 11 * Scale : ReadingFontSize;
             text.StrokeThickness *= (label ? 1.35 : 1.45) / 2.4;
             text.SmallScale = 0.8;

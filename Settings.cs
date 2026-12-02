@@ -2,9 +2,27 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace StatsOSD
 {
+    public sealed class PanelAppearance
+    {
+        public double FontScale { get; set; } = 1.0;
+        public string FontFamily { get; set; } = "Consolas";
+        public bool TextBold { get; set; }
+        public bool TextOutline { get; set; } = true;
+        public int BackgroundAlpha { get; set; } = 50;
+
+        internal void Normalize()
+        {
+            // WPF FormattedText accepts up to 35,791 DIPs with a 19-DIP base.
+            if (!(FontScale > 0 && 19 * FontScale <= 35791)) FontScale = 1.0;
+            if (string.IsNullOrWhiteSpace(FontFamily)) FontFamily = "Consolas";
+            BackgroundAlpha = Math.Clamp(BackgroundAlpha, 0, 100);
+        }
+    }
+
     public sealed class Settings
     {
         public int Corner { get; set; } = 3;          // 0左上 1右上 2左下 3右下（新安装默认右下角）
@@ -12,7 +30,9 @@ namespace StatsOSD
         public bool ShowDesktopOverlay { get; set; } = true;
         public bool ShowTaskbarReadings { get; set; }
         public bool TaskbarDetailed { get; set; }
-        public int BackgroundAlpha { get; set; } = 50; // 0-100：色块不透明度（%）；新安装默认 50%
+        public string TaskbarDisplay { get; set; } = ""; // 空值表示跟随主屏
+        public PanelAppearance DesktopAppearance { get; set; } = new();
+        public PanelAppearance TaskbarAppearance { get; set; } = new();
         public bool ForceTopmost { get; set; } = false; // 强制顶层：定时重新抢占 Z 序
         public string PositionMode { get; set; } = "corner"; // corner=贴角 | free=自由位置
         public int FreeX { get; set; } = -1;           // 自由位置 X（DIP，副屏坐标可以为负）
@@ -24,10 +44,6 @@ namespace StatsOSD
         public bool? HorizontalGroups { get; set; }                      // null 时沿用当前预设的排列方向
         internal bool ArrangeGroupsHorizontally =>
             HorizontalGroups ?? string.Equals(LayoutPreset, "mini", StringComparison.OrdinalIgnoreCase);
-        public double FontScale { get; set; } = 1.0;                     // 全局字号缩放
-        public string FontFamily { get; set; } = "Consolas";             // 全局字体
-        public bool TextBold { get; set; }
-        public bool TextOutline { get; set; } = true;                    // 字体描边（透明背景下提升可读性，默认开）
 
         private static string DirPath
         {
@@ -40,6 +56,11 @@ namespace StatsOSD
         }
 
         private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+        private static readonly string[] LegacyAppearanceFields =
+        {
+            nameof(PanelAppearance.FontScale), nameof(PanelAppearance.FontFamily),
+            nameof(PanelAppearance.TextBold), nameof(PanelAppearance.TextOutline), nameof(PanelAppearance.BackgroundAlpha)
+        };
         private static readonly object FileLock = new();
         internal event Action<string> SaveFailed;
 
@@ -56,19 +77,8 @@ namespace StatsOSD
                 {
                     using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                     using var reader = new StreamReader(stream);
-                    var s = JsonSerializer.Deserialize<Settings>(reader.ReadToEnd());
-                    if (s != null)
-                    {
-                        // Match the renderer's fallbacks so the menu and saved values agree.
-                        if (s.Corner is < 0 or > 3) s.Corner = 3;
-                        s.BackgroundAlpha = Math.Clamp(s.BackgroundAlpha, 0, 100);
-                        string preset = s.LayoutPreset?.ToLowerInvariant();
-                        s.LayoutPreset = preset is "mini" or "detailed" ? preset : "standard";
-                        // WPF FormattedText accepts at most 35,791 DIPs. Keep custom scales
-                        // that fit the 19-DIP base, including sizes between menu presets.
-                        if (!(s.FontScale > 0 && 19 * s.FontScale <= 35791)) s.FontScale = 1.0;
-                        return s;
-                    }
+                    var settings = ReadSettings(reader.ReadToEnd());
+                    if (settings != null) return settings;
                 }
             }
             catch (Exception ex)
@@ -87,8 +97,32 @@ namespace StatsOSD
                     "cpu.temp", "cpu.power", "gpu.temp", "gpu.power", "mem.used", "cpu.load", "gpu.load"
                 },
                 LayoutPreset = "mini",
-                FontScale = 1.2
+                DesktopAppearance = new PanelAppearance { FontScale = 1.2 },
+                TaskbarAppearance = new PanelAppearance { FontScale = 1.2 }
             };
+        }
+
+        internal static Settings ReadSettings(string json)
+        {
+            var root = JsonNode.Parse(json)?.AsObject();
+            if (root == null) return null;
+            // A per-panel value takes precedence over the shared value from v1.4.
+            foreach (string panel in new[] { nameof(DesktopAppearance), nameof(TaskbarAppearance) })
+            {
+                var appearance = root[panel]?.AsObject();
+                if (appearance == null) root[panel] = appearance = new JsonObject();
+                foreach (string field in LegacyAppearanceFields)
+                    if (!appearance.ContainsKey(field) && root[field] != null)
+                        appearance[field] = root[field].DeepClone();
+            }
+            var settings = root.Deserialize<Settings>();
+            settings.DesktopAppearance.Normalize();
+            settings.TaskbarAppearance.Normalize();
+            settings.TaskbarDisplay ??= "";
+            if (settings.Corner is < 0 or > 3) settings.Corner = 3;
+            string preset = settings.LayoutPreset?.ToLowerInvariant();
+            settings.LayoutPreset = preset is "mini" or "detailed" ? preset : "standard";
+            return settings;
         }
 
         public void Save()

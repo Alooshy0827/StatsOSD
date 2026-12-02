@@ -142,6 +142,7 @@ namespace StatsOSD
             _cpuVendor = cpu;
             _gpuVendor = gpu;
             RefreshGroupBackgrounds();
+            StandardBackgroundChanged?.Invoke();
         }
 
         private Brush GroupColor(string group)
@@ -151,7 +152,9 @@ namespace StatsOSD
             return BrGroupNeutral;
         }
 
-        internal Brush GetGroupBackground(string group) => Tint(GroupColor(group), BlockAlpha);
+        internal Brush GetGroupBackground(string group) => Tint(GroupColor(group), AlphaByte(_blockAlpha));
+        internal Brush GetTaskbarGroupBackground(string group) => Tint(GroupColor(group), AlphaByte(TaskbarAppearance.BackgroundAlpha));
+        private static byte AlphaByte(int percent) => (byte)(Math.Clamp(percent, 0, 100) * 255 / 100);
 
         private static Brush VendorBrush(string vendor)
         {
@@ -364,11 +367,6 @@ namespace StatsOSD
             RefreshGroupBackgrounds();
         }
 
-        private byte BlockAlpha
-        {
-            get { return (byte)(Math.Max(0, Math.Min(100, _blockAlpha)) * 255 / 100); }
-        }
-
         public OverlayWindow()
         {
             InitializeComponent();
@@ -446,6 +444,9 @@ namespace StatsOSD
         }
 
         private Settings _cfg;
+        private static readonly PanelAppearance InitialAppearance = new() { TextOutline = false };
+        private PanelAppearance DesktopAppearance => _cfg?.DesktopAppearance ?? InitialAppearance;
+        internal PanelAppearance TaskbarAppearance => _cfg?.TaskbarAppearance ?? InitialAppearance;
         internal List<MetricDef> SelectedMetrics => Metrics.Resolve(_cfg?.Metrics);
         private bool _desktopContentRequested;
         private Sample _lastSample;
@@ -461,45 +462,43 @@ namespace StatsOSD
         /// <summary>文字描边画笔（关闭时返回 null）——由 OutlinedText 用几何轮廓描线实现</summary>
         internal Brush OutlineBrush
         {
-            get { return (_cfg != null && _cfg.TextOutline) ? Brushes.Black : null; }
+            get { return DesktopAppearance.TextOutline ? Brushes.Black : null; }
         }
 
         /// <summary>提示类文字（警告/拖动提示）仍用柔和阴影，避免与主数据抢眼</summary>
         private System.Windows.Media.Effects.Effect OutlineOrNull
         {
-            get { return (_cfg != null && _cfg.TextOutline) ? OutlineEffect : null; }
+            get { return DesktopAppearance.TextOutline ? OutlineEffect : null; }
         }
 
         /// <summary>应用配置并重建面板内容</summary>
         public void ApplyConfig(Settings cfg)
         {
             _cfg = cfg;
+            _blockAlpha = DesktopAppearance.BackgroundAlpha;
             BuildContent();
             StandardContentChanged?.Invoke();
         }
 
-        internal double Scale
-        {
-            get { return (_cfg == null || _cfg.FontScale <= 0) ? 1.0 : _cfg.FontScale; }
-        }
-
-        internal string FontName
-        {
-            get { return (_cfg == null || string.IsNullOrWhiteSpace(_cfg.FontFamily)) ? "Consolas" : _cfg.FontFamily; }
-        }
-
+        private double Scale => DesktopAppearance.FontScale;
+        private string FontName => DesktopAppearance.FontFamily;
         private double ValueFontSize => 19 * Scale * 0.68;
-        internal FontWeight DisplayTextWeight => _cfg?.TextBold == true ? FontWeights.Bold : FontWeights.Normal;
+        private FontWeight DisplayTextWeight => DesktopAppearance.TextBold ? FontWeights.Bold : FontWeights.Normal;
         // 粗体的笔画已经更宽，收细外缘以保留数字和单位的字腔。
-        private double OutlineScale => Scale * (_cfg?.TextBold == true ? 0.75 : 1.0);
+        private static double StrokeScale(PanelAppearance appearance) => appearance.FontScale * (appearance.TextBold ? 0.75 : 1.0);
+        private double OutlineScale => StrokeScale(DesktopAppearance);
 
-        internal void StyleMetricText(OutlinedText text, bool label, Brush readingBrush = null)
+        private void StyleMetricText(OutlinedText text, bool label) => StyleMetricText(text, DesktopAppearance, label);
+        internal void StyleTaskbarMetricText(OutlinedText text, bool label, Brush readingBrush = null) =>
+            StyleMetricText(text, TaskbarAppearance, label, readingBrush);
+
+        private static void StyleMetricText(OutlinedText text, PanelAppearance appearance, bool label, Brush readingBrush = null)
         {
-            text.FontName = FontName;
-            text.FontSize = label ? 11.5 * Scale : ValueFontSize;
-            text.FontWeight = DisplayTextWeight;
-            text.StrokeBrush = OutlineBrush;
-            text.StrokeThickness = 2 * OutlineScale;
+            text.FontName = appearance.FontFamily;
+            text.FontSize = (label ? 11.5 : 19 * 0.68) * appearance.FontScale;
+            text.FontWeight = appearance.TextBold ? FontWeights.Bold : FontWeights.Normal;
+            text.StrokeBrush = appearance.TextOutline ? Brushes.Black : null;
+            text.StrokeThickness = 2 * StrokeScale(appearance);
             text.SmallScale = 0.78;
             text.TextBrush = label ? BrGroupName : (readingBrush ?? BrCool);
             text.SuffixBrush = BrUnit;
@@ -540,13 +539,7 @@ namespace StatsOSD
 
         private void RefreshGroupBackgrounds()
         {
-            ApplyGroupBackgrounds(RowsPanel);
-            StandardBackgroundChanged?.Invoke();
-        }
-
-        private void ApplyGroupBackgrounds(Panel host)
-        {
-            foreach (Border block in host.Children)
+            foreach (Border block in RowsPanel.Children)
                 block.Background = GetGroupBackground((string)block.Tag);
         }
 

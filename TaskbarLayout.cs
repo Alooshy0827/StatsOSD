@@ -28,16 +28,20 @@ namespace StatsOSD
             internal bool Vertical => Bar.Width < Bar.Height;
         }
 
-        internal static ShellBounds? ReadShellBounds()
+        internal static ShellBounds? ReadShellBounds(IntPtr host)
         {
-            IntPtr host = CurrentTaskbar();
             if (host == IntPtr.Zero || !GetWindowRect(host, out var bar)) return null;
-            IntPtr tray = FindWindowEx(host, IntPtr.Zero, "TrayNotifyWnd", null);
-            if (tray == IntPtr.Zero || !GetWindowRect(tray, out var notification)) return null;
             var bounds = bar.ToRectangle();
-            var trayBounds = Rectangle.Intersect(bounds, notification.ToRectangle());
+            if (bounds.Width <= 0 || bounds.Height <= 0) return null;
+            var trayBounds = Rectangle.Empty;
+            IntPtr tray = FindWindowEx(host, IntPtr.Zero, "TrayNotifyWnd", null);
+            if (tray != IntPtr.Zero && GetWindowRect(tray, out var notification))
+                trayBounds = Rectangle.Intersect(bounds, notification.ToRectangle());
+            // Secondary taskbars often only expose their clock through UI Automation. A primary
+            // taskbar without its notification area is usually still being constructed by Explorer.
+            if ((trayBounds.Width <= 0 || trayBounds.Height <= 0) && host == CurrentTaskbar()) return null;
             uint dpi = GetDpiForWindow(host);
-            if (trayBounds.Width <= 0 || trayBounds.Height <= 0 || dpi == 0) return null;
+            if (dpi == 0) return null;
             return new ShellBounds(host, bounds, trayBounds, dpi);
         }
 
@@ -48,15 +52,22 @@ namespace StatsOSD
             var types = new[] { ControlType.Button, ControlType.ListItem, ControlType.TabItem,
                 ControlType.MenuItem, ControlType.CheckBox, ControlType.RadioButton, ControlType.Edit,
                 ControlType.SplitButton, ControlType.Hyperlink, ControlType.ComboBox };
-            var conditions = Array.ConvertAll(types, t => (Condition)new PropertyCondition(AutomationElement.ControlTypeProperty, t));
-            return new AndCondition(new PropertyCondition(AutomationElement.IsOffscreenProperty, false), new OrCondition(conditions));
+            var conditions = new List<Condition>();
+            foreach (var type in types) conditions.Add(new PropertyCondition(AutomationElement.ControlTypeProperty, type));
+            foreach (string name in new[] { "ClockButton", "TrayClockWClass", "SystemTray.SystemTrayFrame" })
+                conditions.Add(new PropertyCondition(AutomationElement.ClassNameProperty, name));
+            return new AndCondition(new PropertyCondition(AutomationElement.IsOffscreenProperty, false), new OrCondition(conditions.ToArray()));
         }
 
         internal readonly record struct CardSizes(SizeD Horizontal, SizeD Vertical, double ReadingFontSize);
 
         public static TaskbarLayout Locate(double fontScale, CardSizes? cards = null)
         {
-            if (ReadShellBounds() is not ShellBounds shell) return null;
+            return ReadShellBounds(CurrentTaskbar()) is ShellBounds shell ? LocateOn(shell, fontScale, cards) : null;
+        }
+
+        internal static TaskbarLayout LocateOn(ShellBounds shell, double fontScale, CardSizes? cards)
+        {
             var (host, barBounds, trayBounds, dpi) = shell;
             bool vertical = shell.Vertical;
 
