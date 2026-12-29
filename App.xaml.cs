@@ -29,9 +29,11 @@ namespace StatsOSD
 
         // 后台采样：采样跑在独立线程，界面只读缓存 —— 底层驱动卡住时界面不会跟着冻结
         private System.Threading.Timer _sampler;
-        private volatile Sample _latest;
+        private volatile SampleHistory _history;
+        private volatile int _sampleInterval;
+        private int _pendingUpdate;
+        private Sample _lastPresented;
         private Sample _displaySample;
-        private long _watchdogStart;
         private static readonly Sample InitializingSample = new Sample { Warn = "正在初始化传感器…" };
         private static readonly Sample InitialTimeoutSample = new Sample { Warn = "传感器无响应，正在等待首次读数…" };
         private readonly object _sensorGate = new object();
@@ -39,13 +41,14 @@ namespace StatsOSD
         private volatile bool _stopping;
         private bool _dumping;
         private bool _systemMenuBusy;
-        private bool _vendorsApplied;
+        private SensorDevices _devices, _demoDevices;
         private string _vendorArgCpu, _vendorArgGpu;
         private string _menuDumpPath;
         private bool _stallLogged;
         private System.Threading.Mutex _singleInstance;
 
         private WF.ToolStripMenuItem _miVisible;
+        private WF.ToolStripMenuItem _miTaskbarVisible;
         private WF.ToolStripMenuItem _miFreePosition;
         private WF.ToolStripMenuItem _miPassthru;
         private WF.ToolStripMenuItem _miTopmost;
@@ -59,7 +62,7 @@ namespace StatsOSD
         private WF.ToolStripMenuItem _miDisplays;
         private readonly WF.ToolStripMenuItem[] _miIconPlace = new WF.ToolStripMenuItem[2];
         private static readonly string[] LayoutIds = { "mini", "standard", "detailed" };
-        private static readonly double[] FontScales = { 0.85, 1.0, 1.2, 1.4 };
+        internal static readonly double[] FontScales = { 0.85, 1.0, 1.2, 1.4 };
 
         protected override void OnStartup(StartupEventArgs e)
         {
@@ -87,6 +90,8 @@ namespace StatsOSD
 
             _cfg = Settings.Load();
             _cfg.SaveFailed += OnSettingsSaveFailed;
+            _sampleInterval = _cfg.SampleIntervalMs;
+            _history = new SampleHistory(_cfg.GpuId);
             _demo = HasFlag(e.Args, "--demo");
             _menuDumpPath = ParseArg(e.Args, "--menu");
 
@@ -99,6 +104,7 @@ namespace StatsOSD
                 if (parts.Length > 1) _vendorArgGpu = parts[1].Trim();
                 Log("vendor override: cpu=" + _vendorArgCpu + " gpu=" + _vendorArgGpu);
             }
+            WF.Application.EnableVisualStyles();
             BuildTray();
             if (!toolMode) _ = UpdateSystemMenuAsync(syncStartup: true);
 
@@ -229,15 +235,15 @@ namespace StatsOSD
                 return;
             }
 
-            _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-            _timer.Tick += OnTick;                  // UI 线程只负责把缓存的数据画出来
+            // Successful samples post directly to the UI. Check Explorer and the watchdog
+            // independently when the user selects a slower interval or a driver stalls.
+            _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+            _timer.Tick += OnTick;
             _timer.Start();
 
             if (_demo) Log("demo mode: 使用合成数据（不读取真实传感器）");
 
-            // 采样在后台线程进行（每秒一次），界面永不因驱动调用而卡死
-            _watchdogStart = Environment.TickCount64;
-            _sampler = new System.Threading.Timer(DoSample, null, 0, 1000);
+            _sampler = new System.Threading.Timer(DoSample, null, 0, _sampleInterval);
             Log("background sampler started");
         }
 
@@ -270,8 +276,16 @@ namespace StatsOSD
         /// <summary>演示/自检用合成数据：CPU 85（应为橙）、GPU 90（应为红）</summary>
         private Sample MakeDemoSample()
         {
+            string cpu = _vendorArgCpu ?? "Intel";
+            string gpu = _vendorArgGpu ?? "NVIDIA";
+            if (_demoDevices == null)
+            {
+                var card = new GpuDevice("demo", DemoModel(gpu), gpu);
+                _demoDevices = new SensorDevices(DemoModel(cpu), cpu, "DDR5 5600", new[] { card }, card);
+            }
             return new Sample
             {
+                Devices = _demoDevices,
                 CpuTemp = 85,
                 CpuLoad = 42,
                 CpuPower = 88,
@@ -297,6 +311,11 @@ namespace StatsOSD
                 _overlay?.ApplyCorner();
                 _taskbarReadings?.RefreshDisplays();
                 if (_miDisplays?.DropDown.Visible == true) RefreshDisplayMenu();
+                if (_center != null)
+                {
+                    _center.FitToWorkArea(WF.Screen.FromControl(_center).WorkingArea);
+                    _center.RefreshDisplays();
+                }
             });
         }
 
@@ -307,8 +326,7 @@ namespace StatsOSD
             Dispatcher.InvokeAsync(() =>
             {
                 if (_stopping) return;
-                _watchdogStart = Environment.TickCount64;
-                _stallLogged = false;
+                ResetSampling();
                 Log("system resumed from sleep (watchdog timer reset)");
                 _overlay?.ApplyCorner();
                 _taskbarReadings?.RefreshDisplays();
@@ -317,30 +335,31 @@ namespace StatsOSD
 
         private void OnTick(object sender, EventArgs e)
         {
-            // 硬件厂商拿到后应用一次（用于分组配色）
-            if (!_vendorsApplied)
-            {
-                string cpuV = !string.IsNullOrEmpty(_vendorArgCpu) ? _vendorArgCpu : (_demo ? "Intel" : null);
-                string gpuV = !string.IsNullOrEmpty(_vendorArgGpu) ? _vendorArgGpu : (_demo ? "NVIDIA" : null);
-                if (_demo || _sensors.IsOpen)
-                {
-                    _vendorsApplied = true;
-                    string cpuF = cpuV ?? _sensors.CpuVendor;
-                    string gpuF = gpuV ?? _sensors.GpuVendor;
-                    _overlay.SetVendors(cpuF, gpuF);
-                    _taskbarReadings.SetBackgrounds(_overlay.GetTaskbarGroupBackground);
-                    _overlay.SetModels(
-                        Sensors.ShortModel(_demo ? DemoModel(cpuF) : _sensors.CpuName, false),
-                        Sensors.ShortModel(_demo ? DemoModel(gpuF) : _sensors.GpuName, true),
-                        _demo ? "DDR5 5600" : _sensors.MemType);
-                }
-            }
-
-            Sample s = _latest;
-            if (s != null && s.CollectedAt < _watchdogStart) s = null;
+            if (_stopping) return;
+            var history = _history;
+            Sample s = history.Latest;
             // Use elapsed time so adjusting the system clock cannot mark a healthy sample stale.
-            long ageMs = Environment.TickCount64 - Math.Max(_watchdogStart, s?.CollectedAt ?? 0);
-            bool stalled = ageMs > 5000;
+            long ageMs = Environment.TickCount64 - (s?.CollectedAt ?? history.StartedAt);
+            bool stalled = ageMs > Math.Max(5000, _sampleInterval * 2 + 1000);
+            if (_displaySample != null && ReferenceEquals(s, _lastPresented) && stalled == _stallLogged)
+            {
+                _taskbarReadings.CheckPosition();
+                if (stalled) _center?.UpdateReadings();
+                return;
+            }
+            // Switching back before the worker runs can reuse the device descriptor.
+            // The first reading in each session must still clear the pending UI state.
+            bool firstDevices = _lastPresented?.Devices == null;
+            _lastPresented = s;
+            if (s?.Devices != null && (firstDevices || !ReferenceEquals(_devices, s.Devices)))
+            {
+                _devices = s.Devices;
+                _overlay.SetVendors(_vendorArgCpu ?? _devices.CpuVendor, _vendorArgGpu ?? _devices.Gpu?.Vendor);
+                _taskbarReadings.SetBackgrounds(_overlay.GetTaskbarGroupBackground);
+                _overlay.SetModels(Sensors.ShortModel(_devices.CpuName, false),
+                    Sensors.ShortModel(_devices.Gpu?.Name, true), _devices.Memory);
+                _center?.RefreshDevices();
+            }
             if (stalled)
             {
                 if (!_stallLogged)
@@ -364,6 +383,7 @@ namespace StatsOSD
             }
             _displaySample = s;
             if (_overlay.IsVisible) _overlay.Update(s);
+            _center?.UpdateReadings();
 
             if (s.Warn != _lastWarn)
             {
@@ -377,26 +397,57 @@ namespace StatsOSD
                     s.CpuTemp, s.CpuLoad, s.CpuPower, s.GpuTemp, s.GpuLoad, s.GpuPower));
             }
 
-            string tip = stalled ? "传感器无响应" : $"CPU {s.CpuTemp?.ToString("0°C") ?? "--"}  GPU {s.GpuTemp?.ToString("0°C") ?? "--"}";
+            string tip = stalled ? "传感器无响应" : $"CPU {s.CpuTemp?.ToString("0°C") ?? "--"}  GPU {s.GpuTemp?.ToString("0°C") ?? "--"}  MEM {s.MemPercent?.ToString("0'%'") ?? "--"}";
             if (_tray.Text != tip) _tray.Text = tip;
+        }
+
+        private void PresentLatest()
+        {
+            Interlocked.Exchange(ref _pendingUpdate, 0);
+            if (_stopping) return;
+            _timer.Stop();
+            _timer.Start();
+            OnTick(null, EventArgs.Empty);
+        }
+
+        private void ResetSampling()
+        {
+            _history = new SampleHistory(_cfg.GpuId);
+            _displaySample = null;
+            _stallLogged = false;
+            _center?.ResetHistory();
+            OnTick(null, EventArgs.Empty);
+            _sampler?.Change(0, _sampleInterval);
+        }
+
+        // A GPU change or resume requests an immediate reading. If the timer
+        // couldn't acquire the sensor gate, try again once its owner has left.
+        private void RetryFirstReading()
+        {
+            if (!_stopping && _history.Latest == null) _sampler?.Change(0, _sampleInterval);
         }
 
         /// <summary>后台采样线程：绝不阻塞 UI；上一次没返回（可能卡在驱动里）就跳过本次</summary>
         private void DoSample(object state)
         {
             if (_stopping || !Monitor.TryEnter(_sensorGate)) return;
+            var history = _history;
             try
             {
                 if (_stopping) return;
+                int interval = _sampleInterval;
                 long start = Environment.TickCount64;
                 if (!_demo && !_sensors.IsOpen && start >= _nextOpenAttempt)
                 {
                     _sensors.Open();
                     _nextOpenAttempt = Environment.TickCount64 + 10000;
                 }
-                Sample sample = _demo ? MakeDemoSample() : _sensors.Sample();
+                Sample sample = _demo ? MakeDemoSample() : _sensors.Sample(history.GpuId);
                 sample.CollectedAt = Environment.TickCount64;
-                _latest = sample;
+                sample.IntervalMs = interval;
+                history.Record(sample);
+                if (!_stopping && history == _history && Interlocked.Exchange(ref _pendingUpdate, 1) == 0)
+                    Dispatcher.InvokeAsync(PresentLatest, DispatcherPriority.Background);
                 long elapsed = sample.CollectedAt - start;
                 if (elapsed > 2000) Log("slow sample: " + elapsed + " ms");
             }
@@ -407,6 +458,8 @@ namespace StatsOSD
             finally
             {
                 Monitor.Exit(_sensorGate);
+                if (!_stopping && history != _history)
+                    Dispatcher.InvokeAsync(RetryFirstReading, DispatcherPriority.Background);
             }
         }
 
@@ -417,13 +470,11 @@ namespace StatsOSD
             _tray = new WF.NotifyIcon { Icon = LoadAppIcon(), Text = "StatsOSD", Visible = true };
             var menu = new WF.ContextMenuStrip { Renderer = new TrayMenuRenderer() };
 
+            Add(menu.Items, "监控中心…", (s, e) => OpenCenter());
+            menu.Items.Add(new WF.ToolStripSeparator());
             _miVisible = AddToggle(menu.Items, "显示为悬浮窗", (s, e) => ToggleVisible(), _cfg.ShowDesktopOverlay);
-            AddToggle(menu.Items, "显示在任务栏", (s, e) =>
-            {
-                _cfg.ShowTaskbarReadings = ((WF.ToolStripMenuItem)s).Checked;
-                _taskbarReadings.SetEnabled(_cfg.ShowTaskbarReadings);
-                _cfg.Save();
-            }, _cfg.ShowTaskbarReadings);
+            _miTaskbarVisible = AddToggle(menu.Items, "显示在任务栏",
+                (s, e) => SetTaskbarVisible(_miTaskbarVisible.Checked), _cfg.ShowTaskbarReadings);
             menu.Items.Add(new WF.ToolStripSeparator());
 
             BuildDesktopMenu(Add(menu.Items, "悬浮窗设置"));
@@ -460,7 +511,7 @@ namespace StatsOSD
             Add(menu.Items, "退出 StatsOSD", (s, e) => ExitApp());
 
             _tray.ContextMenuStrip = menu;
-            _tray.DoubleClick += (s, e) => ToggleVisible();
+            BindTrayClicks();
             _taskbarReadings = new TaskbarReadings();
             if (_menuDumpPath != null)
             {
@@ -521,8 +572,7 @@ namespace StatsOSD
             _miHorizontalGroups = AddChoice(direction, "横向排列", (s, e) => SetGroupDirection(true));
             _miVerticalGroups = AddChoice(direction, "竖向排列", (s, e) => SetGroupDirection(false));
 
-            BuildAppearanceMenu(Add(items, "外观"), "悬浮窗", _cfg.DesktopAppearance,
-                () => _overlay.ApplyConfig(_cfg), () => _overlay.SetBackgroundAlpha(_cfg.DesktopAppearance.BackgroundAlpha));
+            BuildAppearanceMenu(Add(items, "外观"), "悬浮窗", _cfg.DesktopAppearance);
             var position = Add(items, "停靠位置");
             string[] corners = { "左上角", "右上角", "左下角", "右下角" };
             for (int i = 0; i < corners.Length; i++)
@@ -533,8 +583,8 @@ namespace StatsOSD
             _miFreePosition = AddChoice(position, "自由位置（拖动调整）", (s, e) => StartDragMode());
             _miFreePosition.ToolTipText = "拖动桌面面板并松开以保存位置";
             _miFreePosition.Enabled = _cfg.ShowDesktopOverlay;
-            _miPassthru = AddToggle(items, "鼠标穿透", (s, e) => TogglePassthrough(), _cfg.ClickThrough);
-            _miTopmost = AddToggle(items, "强制置顶", (s, e) => ToggleForceTopmost(), _cfg.ForceTopmost);
+            _miPassthru = AddToggle(items, "鼠标穿透", (s, e) => SetPassthrough(_miPassthru.Checked), _cfg.ClickThrough);
+            _miTopmost = AddToggle(items, "强制置顶", (s, e) => SetForceTopmost(_miTopmost.Checked), _cfg.ForceTopmost);
         }
 
         private void BuildTaskbarMenu(WF.ToolStripMenuItem taskbar)
@@ -542,13 +592,11 @@ namespace StatsOSD
             var items = taskbar.DropDownItems;
             var layout = Add(items, "布局");
             _miTaskbarCompact = AddChoice(layout, "简洁", (s, e) => SetTaskbarLayout(false));
-            _miTaskbarCompact.ToolTipText = "显示 CPU、GPU 温度和内存占用率";
             _miTaskbarDetailed = AddChoice(layout, "详细", (s, e) => SetTaskbarLayout(true));
             _miTaskbarDetailed.ToolTipText = "CPU 和 GPU 按相同指标对齐，内存单独显示";
             SyncTaskbarLayoutChecks();
-            BuildAppearanceMenu(Add(items, "外观"), "任务栏", _cfg.TaskbarAppearance,
-                () => _taskbarReadings.ApplyAppearance(_overlay),
-                () => _taskbarReadings.SetBackgrounds(_overlay.GetTaskbarGroupBackground));
+            Add(items, "布局与指标…", (s, e) => OpenCenter(CenterPage.Taskbar));
+            BuildAppearanceMenu(Add(items, "外观"), "任务栏", _cfg.TaskbarAppearance);
             _miDisplays = Add(items, "显示器");
             RefreshDisplayMenu();
             _miDisplays.DropDownOpening += (s, e) => RefreshDisplayMenu();
@@ -564,9 +612,7 @@ namespace StatsOSD
             {
                 var item = AddChoice(_miDisplays, label, (s, e) =>
                 {
-                    _cfg.TaskbarDisplay = id;
-                    _taskbarReadings.SetDisplay(id);
-                    _cfg.Save();
+                    SetTaskbarDisplay(id);
                     foreach (WF.ToolStripItem sibling in items)
                         if (sibling is WF.ToolStripMenuItem choice) choice.Checked = ReferenceEquals(choice, s);
                 });
@@ -587,8 +633,7 @@ namespace StatsOSD
             }
         }
 
-        private void BuildAppearanceMenu(WF.ToolStripMenuItem appearance, string target, PanelAppearance style,
-            Action applyText, Action applyBackground)
+        private void BuildAppearanceMenu(WF.ToolStripMenuItem appearance, string target, PanelAppearance style)
         {
             var items = appearance.DropDownItems;
             var size = Add(items, "字体大小");
@@ -597,27 +642,22 @@ namespace StatsOSD
                 var option = AddChoice(size, name, (s, e) =>
                 {
                     style.FontScale = scale;
-                    foreach (WF.ToolStripMenuItem choice in size.DropDownItems)
-                        choice.Checked = ReferenceEquals(choice, s);
-                    applyText();
-                    _cfg.Save();
+                    ApplyAppearance(style);
                 });
-                option.Checked = style.FontScale == scale;
+                option.Tag = scale;
             }
             string[] names = { "小", "中", "大", "特大" };
             for (int i = 0; i < names.Length; i++) AddSize(names[i], FontScales[i]);
             if (!FontScales.Contains(style.FontScale)) AddSize($"自定义（{style.FontScale:0.##%}）", style.FontScale);
-            AddToggle(items, "粗体文本", (s, e) =>
+            var bold = AddToggle(items, "粗体文本", (s, e) =>
             {
                 style.TextBold = ((WF.ToolStripMenuItem)s).Checked;
-                applyText();
-                _cfg.Save();
+                ApplyAppearance(style);
             }, style.TextBold);
-            AddToggle(items, "字体描边", (s, e) =>
+            var outline = AddToggle(items, "字体描边", (s, e) =>
             {
                 style.TextOutline = ((WF.ToolStripMenuItem)s).Checked;
-                applyText();
-                _cfg.Save();
+                ApplyAppearance(style);
             }, style.TextOutline);
 
             BgAlphaWindow editor = null;
@@ -626,16 +666,23 @@ namespace StatsOSD
             opacity.Click += (s, e) =>
             {
                 if (editor != null) { editor.Activate(); return; }
-                editor = new BgAlphaWindow(target, style.BackgroundAlpha, percent =>
-                {
-                    style.BackgroundAlpha = percent;
-                    opacity.Text = AlphaLabel();
-                    applyBackground();
-                }, _cfg.Save);
+                editor = new BgAlphaWindow(target, style.BackgroundAlpha,
+                    percent => ApplyOpacity(style, percent), _cfg.Save);
                 try { editor.Icon = LoadAppIconSource(); } catch { }
                 editor.Closed += (_, _) => editor = null;
                 editor.Show();
             };
+            void Sync()
+            {
+                foreach (WF.ToolStripMenuItem choice in size.DropDownItems)
+                    choice.Checked = (double)choice.Tag == style.FontScale;
+                bold.Checked = style.TextBold;
+                outline.Checked = style.TextOutline;
+                opacity.Text = AlphaLabel();
+                editor?.SyncValue(style.BackgroundAlpha);
+            }
+            _syncAppearanceMenus += Sync;
+            Sync();
         }
 
         private static void DumpMenuItem(WF.ToolStripItem it, int depth, System.Text.StringBuilder sb)
@@ -655,7 +702,7 @@ namespace StatsOSD
         }
 
         /// <summary>已启用指标（配置为空时按默认项）</summary>
-        private List<string> CurrentMetrics()
+        internal List<string> CurrentMetrics()
         {
             return Metrics.Resolve(_cfg.Metrics).Select(metric => metric.Id).ToList();
         }
@@ -687,9 +734,13 @@ namespace StatsOSD
         {
             string id = item.Tag as string;
             if (string.IsNullOrEmpty(id)) return;
+            SetMetric(id, item.Checked);
+        }
 
+        internal void SetMetric(string id, bool enabled)
+        {
             var list = CurrentMetrics();
-            if (item.Checked)
+            if (enabled)
             {
                 if (!list.Exists(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase))) list.Add(id);
             }
@@ -699,14 +750,21 @@ namespace StatsOSD
             }
             if (list.Count == 0) { SyncMetricChecks(); return; }
 
+            ApplyMetrics(list);
+        }
+
+        internal void ResetSharedMetrics() => ApplyMetrics(Metrics.DefaultSelection());
+
+        private void ApplyMetrics(List<string> list)
+        {
             _cfg.Metrics = list;
-            _cfg.Save();
             _overlay.ApplyConfig(_cfg);
             SyncMetricChecks();
+            SaveSettings();
             Log("metrics -> " + string.Join(",", list));
         }
 
-        private void SetLayout(string preset)
+        internal void SetLayout(string preset)
         {
             _cfg.LayoutPreset = preset;
             ApplyDesktopLayout();
@@ -715,19 +773,20 @@ namespace StatsOSD
         private void SyncTaskbarLayoutChecks()
         {
             _miTaskbarCompact.Checked = !_cfg.TaskbarDetailed;
+            _miTaskbarCompact.ToolTipText = string.Join(" · ", _cfg.CompactMetrics.Select(id => Metrics.ShortName(Metrics.ById(id))));
             _miTaskbarDetailed.Checked = _cfg.TaskbarDetailed;
         }
 
-        private void SetTaskbarLayout(bool detailed)
+        internal void SetTaskbarLayout(bool detailed)
         {
             if (_cfg.TaskbarDetailed == detailed) return;
             _cfg.TaskbarDetailed = detailed;
-            _cfg.Save();
             SyncTaskbarLayoutChecks();
             _taskbarReadings.SetDetailed(detailed, _overlay);
+            SaveSettings();
         }
 
-        private void SetGroupDirection(bool horizontal)
+        internal void SetGroupDirection(bool horizontal)
         {
             _cfg.HorizontalGroups = horizontal;
             ApplyDesktopLayout();
@@ -735,9 +794,9 @@ namespace StatsOSD
 
         private void ApplyDesktopLayout()
         {
-            _cfg.Save();
             _overlay.ApplyConfig(_cfg);
             SyncDesktopLayoutChecks();
+            SaveSettings();
             Log("layout -> " + _cfg.LayoutPreset + ", horizontal groups=" + _cfg.ArrangeGroupsHorizontally);
         }
 
@@ -788,7 +847,7 @@ namespace StatsOSD
         }
 
         /// <summary>进入拖动模式：临时解除鼠标穿透，自由拖动面板调整位置</summary>
-        private void StartDragMode()
+        internal void StartDragMode()
         {
             if (_overlay?.IsVisible != true) return;
             _overlay.DragFinished = (x, y) =>
@@ -796,8 +855,8 @@ namespace StatsOSD
                 _cfg.PositionMode = "free";
                 _cfg.FreeX = (int)Math.Round(x);
                 _cfg.FreeY = (int)Math.Round(y);
-                _cfg.Save();
                 SyncCornerChecks();
+                SaveSettings();
                 Log("position saved (free): " + _cfg.FreeX + "," + _cfg.FreeY);
             };
             _overlay.SetDragMode(true);
@@ -922,7 +981,7 @@ namespace StatsOSD
             catch (Exception ex) { Log("restart explorer error: " + ex.Message); }
         }
 
-        private void ToggleVisible()
+        internal void ToggleVisible()
         {
             if (_overlay == null) return;
             if (_overlay.IsVisible)
@@ -933,7 +992,7 @@ namespace StatsOSD
             }
             else ShowDesktopOverlay();
             _cfg.ShowDesktopOverlay = _overlay.IsVisible;
-            _cfg.Save();
+            SaveSettings();
         }
 
         private void ShowDesktopOverlay()
@@ -958,31 +1017,31 @@ namespace StatsOSD
             catch (Exception ex) { Log("settings notification error: " + ex.Message); }
         }
 
-        private void SetCorner(int k)
+        internal void SetCorner(int k)
         {
             _cfg.PositionMode = "corner";
             _cfg.Corner = k;
-            _cfg.Save();
             if (_overlay != null)
             {
                 _overlay.SetDragMode(false);
                 _overlay.CornerIndex = k;
             }
             SyncCornerChecks();
+            SaveSettings();
         }
 
-        private void TogglePassthrough()
+        internal void SetPassthrough(bool enabled)
         {
-            _cfg.ClickThrough = _miPassthru.Checked;
-            _cfg.Save();
+            _cfg.ClickThrough = _miPassthru.Checked = enabled;
             _overlay?.SetPassthrough(_cfg.ClickThrough);
+            SaveSettings();
         }
 
-        private void ToggleForceTopmost()
+        internal void SetForceTopmost(bool enabled)
         {
-            _cfg.ForceTopmost = _miTopmost.Checked;
-            _cfg.Save();
+            _cfg.ForceTopmost = _miTopmost.Checked = enabled;
             if (_overlay?.IsVisible == true) _overlay.SetForceTopmost(_cfg.ForceTopmost);
+            SaveSettings();
         }
 
         private void ToggleAutoStart() => _ = UpdateSystemMenuAsync(autoStart: _miAutoStart.Checked);
@@ -1064,7 +1123,11 @@ namespace StatsOSD
                 Log("dump error: " + ex.Message);
                 if (notify && !_stopping) _tray.ShowBalloonTip(2500, "StatsOSD", "导出失败：" + ex.Message, WF.ToolTipIcon.Warning);
             }
-            finally { _dumping = false; }
+            finally
+            {
+                _dumping = false;
+                RetryFirstReading();
+            }
         }
 
         private void ExitApp()
@@ -1078,6 +1141,8 @@ namespace StatsOSD
         {
             _stopping = true;
             _timer?.Stop();
+            _trayClickTimer?.Stop();
+            _center?.Close();
             _sampler?.Dispose();
             if (_sampler != null)
             {
@@ -1141,7 +1206,11 @@ namespace StatsOSD
             }
         }
 
-        public static bool IsAdmin()
+        // Elevation changes only when the app restarts in a different process.
+        private static readonly bool Elevated = CheckElevation();
+        public static bool IsAdmin() => Elevated;
+
+        private static bool CheckElevation()
         {
             try
             {

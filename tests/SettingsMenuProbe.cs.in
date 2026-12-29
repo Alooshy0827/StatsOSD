@@ -11,7 +11,7 @@ using System.Windows.Threading;
 using StatsOSD;
 using WF = System.Windows.Forms;
 
-internal static class SettingsMenuProbe
+internal static partial class SettingsMenuProbe
 {
     private const string MissingMonitor = @"\\?\DISPLAY#STATSOSD_QA_DISCONNECTED";
     private static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "StatsOSD", "settings.json");
@@ -21,7 +21,8 @@ internal static class SettingsMenuProbe
     {
         var actualPath = typeof(Settings).GetProperty("FilePath", BindingFlags.Static | BindingFlags.NonPublic);
         Require(Equals(actualPath?.GetValue(null), ConfigPath), "Refusing to use a non-isolated profile");
-        Require(args.Length == 2 && args[0] == "--demo", "The menu test requires demo mode");
+        bool stress = args.Length == 3 && args[2] == "--stress";
+        Require((args.Length == 2 || stress) && args[0] == "--demo", "The menu test requires demo mode");
         Environment.SetEnvironmentVariable("TMP", AppContext.BaseDirectory);
         Environment.SetEnvironmentVariable("TEMP", AppContext.BaseDirectory);
         bool legacy = args[1] == "legacy";
@@ -47,13 +48,35 @@ internal static class SettingsMenuProbe
         var app = new App();
         app.InitializeComponent();
         int status = 2;
+        MonitorWindow openAtExit = null;
         app.Startup += (_, _) => app.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
         {
-            try { Check(app, legacy); status = 0; }
+            try
+            {
+                Check(app, legacy);
+                if (!legacy)
+                {
+                    CheckSlowSampler(app);
+                    CheckTrayClicks(app);
+                    if (stress) CheckStress(app);
+                    // Shutdown closes WPF previews and their native parent in different phases.
+                    app.OpenCenter(CenterPage.Desktop);
+                    openAtExit = Field<MonitorWindow>(app, "_center");
+                    openAtExit.Navigate(CenterPage.Taskbar);
+                    openAtExit.CurrentPanel.Alpha.Value = 57;
+                }
+                status = 0;
+            }
             catch (Exception error) { Console.Error.WriteLine(error); status = 1; }
             finally { app.Shutdown(status); }
         }));
         app.Run();
+        if (!legacy && status == 0)
+        {
+            Require(openAtExit.IsDisposed && Field<MonitorWindow>(app, "_center") == null &&
+                Settings.Load().TaskbarAppearance.BackgroundAlpha == 57, "Exit leaked the center or lost a pending edit");
+            Console.WriteLine("PASS application exit with both previews loaded and a pending edit");
+        }
         return status;
     }
 
@@ -62,7 +85,9 @@ internal static class SettingsMenuProbe
         var menu = Field<WF.NotifyIcon>(app, "_tray").ContextMenuStrip;
         var cfg = Field<Settings>(app, "_cfg");
         var overlay = Field<OverlayWindow>(app, "_overlay");
-        var items = menu.Items.OfType<WF.ToolStripMenuItem>().ToArray();
+        var center = menu.Items.OfType<WF.ToolStripMenuItem>().First();
+        Require(center.Text == "监控中心…", "Missing monitor center entry");
+        var items = menu.Items.OfType<WF.ToolStripMenuItem>().Skip(1).ToArray();
         Require(items.Select(i => i.Text).SequenceEqual(new[] {
             "显示为悬浮窗", "显示在任务栏", "悬浮窗设置", "任务栏设置", "共用指标", "启动与托盘", "工具", "退出 StatsOSD"
         }), "Unexpected top-level settings menu: " + string.Join(" / ", items.Select(i => i.Text)));
@@ -92,11 +117,12 @@ internal static class SettingsMenuProbe
             Require(cfg.TaskbarDetailed && !cfg.ShowTaskbarReadings, "Layout preselection activated the taskbar");
             items[0].PerformClick();
             Require(items[0].Checked && overlay.IsVisible && drag.Enabled && !items[1].Checked, "Show desktop only");
+            Require(Transparent(overlay), "Click-through was not applied to the overlay window");
             drag.PerformClick();
-            Require(overlay.IsDragMode, "Free positioning did not enter drag mode");
+            Require(overlay.IsDragMode && !Transparent(overlay), "Free positioning did not release click-through");
             var corner = Child(Child(desktop, "停靠位置"), "左上角");
             corner.PerformClick();
-            Require(corner.Checked && !drag.Checked && !overlay.IsDragMode && cfg.Corner == 0,
+            Require(corner.Checked && !drag.Checked && !overlay.IsDragMode && Transparent(overlay) && cfg.Corner == 0,
                 "Choosing a fixed corner did not cancel pending free positioning");
             items[1].PerformClick();
             Require(items[1].Checked && cfg.ShowTaskbarReadings && overlay.IsVisible, "Show both panels");
@@ -113,8 +139,194 @@ internal static class SettingsMenuProbe
         CheckStyle(desktopStyle, "特大", false, true, 17);
         CheckStyle(taskbarStyle, "小", true, false, 81);
         CheckDisplays(Child(taskbar, "显示器"), cfg, legacy);
+        CheckCenter(app, center, taskbar, legacy);
         Console.WriteLine(legacy ? "PASS migrated old settings and adjusted both panels separately"
                                  : "PASS restored appearance, hidden panels, shared metric and offline display");
+    }
+
+    private static void Click(WF.ButtonBase button)
+    {
+        Require(button.Enabled && button.Visible, "Inactive control: " + button.Text);
+        typeof(WF.ButtonBase).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)
+            .Invoke(button, new object[] { EventArgs.Empty });
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder buffer, int length);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int WindowStyle(IntPtr window, int index);
+
+    private static bool Transparent(OverlayWindow overlay) =>
+        (WindowStyle(new System.Windows.Interop.WindowInteropHelper(overlay).Handle, -20) & 0x20) != 0;
+
+    private static void RequireNative(WF.Control control, string windowClass)
+    {
+        var name = new System.Text.StringBuilder(256);
+        GetClassName(control.Handle, name, name.Capacity);
+        Require(name.ToString().Contains(windowClass, StringComparison.OrdinalIgnoreCase),
+            $"Expected native {windowClass}, found {name}");
+    }
+
+    private static void CheckCenter(App app, WF.ToolStripMenuItem open, WF.ToolStripMenuItem taskbar, bool legacy)
+    {
+        var cfg = app.Config;
+        open.PerformClick();
+        var window = Field<MonitorWindow>(app, "_center");
+        Require(window.Visible && window.Navigation.SelectedNode.Index == 0, "Center did not open on overview");
+        RequireNative(window.Navigation, "SysTreeView32");
+        RequireNative(window.DeviceList, "SysListView32");
+        RequireNative(window.MetricPicker, "ComboBox");
+        RequireNative(window.PauseButton, "Button");
+        if (legacy)
+        {
+            CheckMonitoringModel();
+            CheckTaskbarSpace();
+            Require(cfg.SampleIntervalMs == 1000 && cfg.GpuId == "" && cfg.CompactMetrics.SequenceEqual(Metrics.DefaultCompact()),
+                "New fields need backwards-compatible defaults");
+            Click(window.PauseButton);
+            Require(window.PauseButton.Text == "继续图表", "Pause failed");
+            window.DeviceList.Items[1].Selected = true;
+            window.MetricPicker.SelectedIndex = Metrics.All.IndexOf(Metrics.ById("gpu.vram"));
+            Require(window.Reading.Text.EndsWith("MB"), "Changing metric while paused failed");
+            Click(window.PauseButton);
+            Child(taskbar, "布局与指标…").PerformClick();
+            Require(window == Field<MonitorWindow>(app, "_center") && window.Navigation.SelectedNode.Index == 1,
+                "Opening settings must reuse the center");
+            var panel = window.CurrentPanel;
+            RequireNative(panel.Alpha, "msctls_trackbar32");
+            RequireNative(panel.Toggle, "Button");
+            panel.Layouts[0].PerformClick();
+            panel.Presets[1].PerformClick();
+            Require(cfg.CompactMetrics.SequenceEqual(new[] { "cpu.temp", "gpu.load", "gpu.vram" }), "Gaming preset");
+            panel.Slots[0].SelectedIndex = Metrics.All.IndexOf(Metrics.ById("gpu.load"));
+            Require(cfg.CompactMetrics.SequenceEqual(new[] { "gpu.load", "cpu.temp", "gpu.vram" }) &&
+                panel.Slots[1].SelectedIndex == Metrics.All.IndexOf(Metrics.ById("cpu.temp")), "Duplicate slot must swap");
+            panel.Layouts[1].PerformClick();
+            Click(panel.Bold);
+            Require(!Child(Child(taskbar, "外观"), "粗体文本").Checked, "Center did not update the tray");
+            Child(Child(taskbar, "外观"), "粗体文本").PerformClick();
+            Require(panel.Bold.Checked, "Tray did not update the center");
+            panel.Alpha.Value = 42;
+            Require(cfg.TaskbarAppearance.BackgroundAlpha == 42 && cfg.DesktopAppearance.BackgroundAlpha == 17, "Opacity crossed targets");
+            panel.Alpha.Value = 81;
+            panel.Preview.Refresh();
+            CheckPreview(panel.Preview);
+            window.Navigation.SelectedNode = window.Navigation.Nodes[2];
+            panel = window.CurrentPanel;
+            Require(panel.Alpha.Value == 17 && panel.Size.SelectedIndex == 3,
+                "Desktop appearance did not follow active tab");
+            panel.Directions[0].PerformClick();
+            panel.Layouts[0].PerformClick();
+            Require(cfg.ArrangeGroupsHorizontally && cfg.LayoutPreset == "mini", "Desktop layout choices failed");
+            window.Navigation.SelectedNode = window.Navigation.Nodes[3];
+            window.Intervals[2].PerformClick();
+            Require(cfg.SampleIntervalMs == 2000, "Sampling interval did not change");
+            Require(!cfg.ShowDesktopOverlay && !cfg.ShowTaskbarReadings, "Preview made a hidden panel visible");
+        }
+        else
+        {
+            Require(cfg.CompactMetrics.SequenceEqual(new[] { "gpu.load", "cpu.temp", "gpu.vram" }) && cfg.SampleIntervalMs == 2000,
+                "New controls failed to persist across restart");
+            // Keep the generated timeline isolated from the regular demo timer.
+            lock (Field<object>(app, "_sensorGate")) CapturePages(app, window);
+            CheckMonitoringFlow(app, window);
+            window.Navigate(CenterPage.Taskbar);
+            window.CurrentPanel.Alpha.Value = 62;
+        }
+        window.Close();
+        if (!legacy) Require(Settings.Load().TaskbarAppearance.BackgroundAlpha == 62, "Closing lost pending opacity");
+        Require(window.IsDisposed && Field<MonitorWindow>(app, "_center") == null && app.Windows.OfType<OverlayWindow>().Count() == 1, "Leaked a preview window");
+        if (!legacy)
+        {
+            app.OpenCenter(CenterPage.Desktop);
+            var reopened = Field<MonitorWindow>(app, "_center");
+            Require(reopened != window && reopened.Visible, "Unable to reopen the center after disposal");
+            var command = typeof(MonitorWindow).GetMethod("ProcessCmdKey", BindingFlags.NonPublic | BindingFlags.Instance);
+            void Key(WF.Keys key) => command.Invoke(reopened, new object[] { new WF.Message(), key });
+            Key(WF.Keys.Control | WF.Keys.Tab);
+            Require(reopened.Navigation.SelectedNode.Index == 3, "Ctrl+Tab did not switch to sampling");
+            Key(WF.Keys.Control | WF.Keys.Shift | WF.Keys.Tab);
+            Require(reopened.Navigation.SelectedNode.Index == 2, "Ctrl+Shift+Tab did not switch back");
+            CheckSmallViewport(reopened);
+            Key(WF.Keys.Escape);
+            Require(reopened.IsDisposed, "Escape did not close the center");
+        }
+        Console.WriteLine("PASS monitor center, previews, chart controls and tray synchronization");
+    }
+
+    private static void CheckPreview(PanelPreview preview)
+    {
+        var bitmap = preview.Image as System.Drawing.Bitmap;
+        Require(bitmap != null && bitmap.Width > 16 && bitmap.Height > 12, "Empty taskbar preview");
+        Require(bitmap.GetPixel(bitmap.Width - 5, bitmap.Height / 2).A != 0 &&
+            bitmap.GetPixel(bitmap.Width / 2, bitmap.Height - 5).A != 0, "Preview clipped after layout change");
+    }
+
+    // Opt-in UI regression captures use generated data in the isolated demo process only.
+    private static void CapturePages(App app, MonitorWindow window)
+    {
+        var folder = Environment.GetEnvironmentVariable("STATSOSD_TEST_CAPTURES");
+        if (string.IsNullOrWhiteSpace(folder)) return;
+        Directory.CreateDirectory(folder);
+        void Capture(string name)
+        {
+            window.PerformLayout();
+            window.Refresh();
+            using var bitmap = new System.Drawing.Bitmap(window.ClientSize.Width, window.ClientSize.Height);
+            using var graphics = System.Drawing.Graphics.FromImage(bitmap);
+            foreach (WF.Control child in window.Controls)
+            {
+                using var part = new System.Drawing.Bitmap(child.Width, child.Height);
+                child.DrawToBitmap(part, child.ClientRectangle);
+                graphics.DrawImageUnscaled(part, child.Location);
+            }
+            bitmap.Save(Path.Combine(folder, name + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+        }
+        app.SetSampleInterval(1000);
+        app.ResetSharedMetrics();
+        app.SetLayout("standard");
+        app.SetGroupDirection(false);
+        app.Config.DesktopAppearance = new PanelAppearance { FontScale = 1.2 };
+        app.Config.TaskbarAppearance = new PanelAppearance { FontScale = 1.2 };
+        app.SetCompactMetrics(Metrics.DefaultCompact());
+        var latest = app.History.Latest ?? throw new InvalidOperationException("Demo sampler not ready");
+        var history = new SampleHistory(app.Config.GpuId);
+        var now = Environment.TickCount64;
+        var random = new Random(2082);
+        for (int i = 0; i <= 60; i++)
+        {
+            var sample = latest.Clone();
+            sample.CollectedAt = now - (60 - i) * 1000;
+            sample.CpuTemp = Math.Round(53 + 7 * Math.Sin(i * .3) + 5 * Math.Sin(i * .65) + random.Next(10) + (i > 22 && i < 37 ? 14 : 0));
+            sample.GpuTemp = Math.Round(49 + 6 * Math.Sin(i * .18) + random.Next(4));
+            sample.MemPercent = Math.Round(42 + i * .1 + 1.1 * Math.Sin(i * .4) + random.Next(3));
+            sample.MemUsedGb = sample.MemPercent * sample.MemTotalGb / 100;
+            history.Record(sample);
+        }
+        typeof(App).GetField("_history", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(app, history);
+        typeof(App).GetMethod("OnTick", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(app, new object[] { null, EventArgs.Empty });
+        window.Navigate(CenterPage.Overview);
+        Capture("overview");
+        window.DeviceList.Items[1].Selected = true;
+        Capture("gpu");
+        window.Navigate(CenterPage.Taskbar);
+        Capture("detailed");
+        CheckPreview(window.CurrentPanel.Preview);
+        app.SetTaskbarLayout(false);
+        Capture("compact");
+        CheckPreview(window.CurrentPanel.Preview);
+        window.CurrentPanel.Presets[1].PerformClick();
+        Capture("gaming");
+        CheckPreview(window.CurrentPanel.Preview);
+        window.Navigate(CenterPage.Desktop);
+        Capture("desktop");
+        window.Navigate(CenterPage.Sampling);
+        Capture("sampling");
+        window.Size = window.MinimumSize;
+        Capture("sampling-small");
+        window.Navigate(CenterPage.Overview);
+        Capture("overview-small");
     }
 
     private static void SetOpacity(App app, WF.ToolStripMenuItem desktop, WF.ToolStripMenuItem taskbar)

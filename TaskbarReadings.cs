@@ -2,7 +2,6 @@ using System;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
 using System.Windows.Media;
 
@@ -12,10 +11,7 @@ namespace StatsOSD
     {
         private const double PanelCornerRadius = 4; // Windows 11 control radius in DIPs
         private const int PositionRecheckMs = 15000, PositionRetryMs = 3000;
-        private readonly UniformGrid _grid = new UniformGrid();
-        private readonly OutlinedText[] _labels = new OutlinedText[3];
-        private readonly OutlinedText[] _values = new OutlinedText[3];
-        private readonly MetricDef[] _metrics = { Metrics.ById("cpu.temp"), Metrics.ById("gpu.temp"), Metrics.ById("mem.percent") };
+        private CompactStrip _grid;
         private readonly Border _panel;
         private readonly Decorator _measureHost = new Decorator();
         private readonly StackPanel _detailGroups = new StackPanel { Orientation = Orientation.Horizontal };
@@ -23,7 +19,8 @@ namespace StatsOSD
         private readonly TaskbarChangeMonitor _changes;
         private readonly TaskbarDisplays _displays = new();
         private string _displayId = "";
-        private OverlayWindow _detailSource;
+        private OverlayWindow _source;
+        private bool _detailed;
         private TaskbarTable _cards;
         private TaskbarLayout.CardSizes? _cardSizes;
         private DpiScale _measuredDpi;
@@ -44,29 +41,9 @@ namespace StatsOSD
         {
             _changes = new TaskbarChangeMonitor(InvalidatePosition);
             _detailView = new Viewbox { Child = _detailGroups, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly };
-            Grid.SetIsSharedSizeScope(_grid, true);
-            for (int i = 0; i < _metrics.Length; i++)
-            {
-                // Share the reserved width so the three labels and readings use the same scale.
-                var cell = new Grid();
-                cell.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, SharedSizeGroup = "ReadingWidth" });
-                cell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto, SharedSizeGroup = "LabelHeight" });
-                cell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto, SharedSizeGroup = "ValueHeight" });
-                _labels[i] = new OutlinedText { Text = Metrics.TaskbarLabel(_metrics[i].Group), Alignment = TextAlignment.Center };
-                _values[i] = new OutlinedText { Text = "--", Alignment = TextAlignment.Right };
-                _values[i].ReserveReadingSpace("888", _metrics[i].Suffix);
-                Grid.SetRow(_values[i], 1);
-                cell.Children.Add(_labels[i]);
-                cell.Children.Add(_values[i]);
-                _grid.Children.Add(new Border
-                {
-                    Tag = _metrics[i].Group, Padding = new Thickness(1, 0, 1, 0),
-                    Child = new Viewbox { Child = cell, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly }
-                });
-            }
             _panel = new Border
             {
-                Background = Brushes.Transparent, Child = _grid,
+                Background = Brushes.Transparent,
                 UseLayoutRounding = true, SnapsToDevicePixels = true
             };
             // Clip the whole strip so adjoining hardware groups share a straight edge.
@@ -78,14 +55,12 @@ namespace StatsOSD
 
         public void ApplyAppearance(OverlayWindow osd)
         {
-            for (int i = 0; i < _metrics.Length; i++)
-            {
-                osd.StyleTaskbarMetricText(_labels[i], label: true);
-                osd.StyleTaskbarMetricText(_values[i], label: false, readingBrush: _values[i].TextBrush);
-            }
-            SetBackgrounds(osd.GetTaskbarGroupBackground);
+            _source = osd;
+            double? previousWidth = _grid?.CellWidth;
+            _grid?.Configure(osd);
+            _grid?.Update(_latest);
             _cards?.ApplySettings();
-            if (_fontScale == osd.TaskbarAppearance.FontScale) return;
+            if (_fontScale == osd.TaskbarAppearance.FontScale && previousWidth == _grid?.CellWidth) return;
             _fontScale = osd.TaskbarAppearance.FontScale;
             InvalidateCardSizes();
             if (_enabled && !_locating) RefreshPosition();
@@ -93,8 +68,7 @@ namespace StatsOSD
 
         public void SetBackgrounds(Func<string, Brush> backgroundForGroup)
         {
-            foreach (Border block in _grid.Children)
-                block.Background = backgroundForGroup((string)block.Tag);
+            _grid?.RefreshBackgrounds(backgroundForGroup);
             _cards?.RefreshBackgrounds();
         }
 
@@ -130,9 +104,9 @@ namespace StatsOSD
 
         public void SetDetailed(bool detailed, OverlayWindow osd)
         {
-            OverlayWindow source = detailed ? osd : null;
-            if (_detailSource == source) return;
-            _detailSource = source;
+            if (_detailed == detailed && _source == osd) return;
+            _source = osd;
+            _detailed = detailed;
             _generation++;
             if (!_enabled) return;
             ApplyLayout();
@@ -151,12 +125,22 @@ namespace StatsOSD
                 _cards.Dispose();
                 _cards = null;
             }
-            if (_enabled && _detailSource != null)
+            // A hidden panel owns no reading controls, font measurements or cached paths.
+            _panel.Child = null;
+            _grid = null;
+            if (!_enabled) return;
+            if (_detailed)
             {
-                _cards = new TaskbarTable(_detailSource, _detailGroups);
+                _cards = new TaskbarTable(_source, _detailGroups);
                 _cards.LayoutChanged += InvalidateCardSizes;
+                _panel.Child = _detailView;
             }
-            _panel.Child = _cards == null ? _grid : _detailView;
+            else
+            {
+                _grid = new CompactStrip();
+                _grid.Configure(_source);
+                _panel.Child = _grid;
+            }
         }
 
         private void InvalidateCardSizes()
@@ -174,21 +158,13 @@ namespace StatsOSD
             _latest = sample;
             if (!_enabled) return;
             if (_cards != null) _cards.Update(sample);
-            else UpdateCompact(sample);
+            else _grid.Update(sample);
             if (!_locating) RefreshPosition();
         }
 
-        private void UpdateCompact(Sample sample)
+        internal void CheckPosition()
         {
-            for (int i = 0; i < _metrics.Length; i++)
-            {
-                var metric = _metrics[i];
-                double? value = sample == null ? null : metric.Get(sample);
-                if (value.HasValue && !double.IsFinite(value.Value)) value = null;
-                _values[i].Text = Metrics.Format(metric, value);
-                _values[i].Suffix = value.HasValue ? metric.Suffix : "";
-                _values[i].TextBrush = OverlayWindow.ColorFor(metric, value);
-            }
+            if (_enabled && !_locating) RefreshPosition();
         }
 
         // UI elements stay on the dispatcher. Only their DIP dimensions cross into the Explorer query.
@@ -247,6 +223,7 @@ namespace StatsOSD
                 }
                 // UI Automation may call back into WPF. Keep the UI thread available while querying Explorer.
                 double fontScale = _fontScale;
+                double cellWidth = _grid?.CellWidth ?? 0;
                 TaskbarLayout.CardSizes? sizes = _cards == null ? null : MeasureCards();
                 long now = Environment.TickCount64;
                 if (!_positionDirty && sizes == _positionSizes && now < _nextPositionCheck)
@@ -265,7 +242,7 @@ namespace StatsOSD
                 do
                 {
                     _positionDirty = false;
-                    slot = await Task.Run(() => TaskbarLayout.LocateOn(shell.Value, fontScale, sizes));
+                    slot = await Task.Run(() => TaskbarLayout.LocateOn(shell.Value, fontScale, sizes, cellWidth));
                     if (!_enabled || generation != _generation) return;
                     attempts++;
                 } while (_positionDirty && attempts < 2);
@@ -306,11 +283,7 @@ namespace StatsOSD
                     _measureHost.Child = null;
                     _window.RootVisual = _panel;
                 }
-                if (_cards == null)
-                {
-                    _grid.Columns = slot.Vertical ? 1 : 3;
-                    _grid.Rows = slot.Vertical ? 3 : 1;
-                }
+                if (_cards == null) _grid.SetVertical(slot.Vertical);
                 slot.ShowAt(_window.Handle);
                 _lastError = null;
             }

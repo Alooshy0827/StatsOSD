@@ -30,6 +30,9 @@ namespace StatsOSD
         public bool ShowDesktopOverlay { get; set; } = true;
         public bool ShowTaskbarReadings { get; set; }
         public bool TaskbarDetailed { get; set; }
+        public string[] CompactMetrics { get; set; } = StatsOSD.Metrics.DefaultCompact();
+        public string GpuId { get; set; } = "";
+        public int SampleIntervalMs { get; set; } = 1000;
         public string TaskbarDisplay { get; set; } = ""; // 空值表示跟随主屏
         public PanelAppearance DesktopAppearance { get; set; } = new();
         public PanelAppearance TaskbarAppearance { get; set; } = new();
@@ -44,6 +47,7 @@ namespace StatsOSD
         public bool? HorizontalGroups { get; set; }                      // null 时沿用当前预设的排列方向
         internal bool ArrangeGroupsHorizontally =>
             HorizontalGroups ?? string.Equals(LayoutPreset, "mini", StringComparison.OrdinalIgnoreCase);
+        internal static readonly int[] SampleIntervals = { 500, 1000, 2000, 5000 };
 
         private static string DirPath
         {
@@ -104,25 +108,59 @@ namespace StatsOSD
 
         internal static Settings ReadSettings(string json)
         {
-            var root = JsonNode.Parse(json)?.AsObject();
-            if (root == null) return null;
+            if (JsonNode.Parse(json) is not JsonObject root) return null;
             // A per-panel value takes precedence over the shared value from v1.4.
             foreach (string panel in new[] { nameof(DesktopAppearance), nameof(TaskbarAppearance) })
             {
-                var appearance = root[panel]?.AsObject();
-                if (appearance == null) root[panel] = appearance = new JsonObject();
+                if (root[panel] is not JsonObject appearance) root[panel] = appearance = new JsonObject();
                 foreach (string field in LegacyAppearanceFields)
                     if (!appearance.ContainsKey(field) && root[field] != null)
                         appearance[field] = root[field].DeepClone();
             }
-            var settings = root.Deserialize<Settings>();
+            Settings settings;
+            try { settings = root.Deserialize<Settings>(); }
+            catch (JsonException)
+            {
+                // A hand-edited value must not reset unrelated visibility, placement
+                // or appearance choices. Only pay for per-field validation on failure.
+                foreach (string key in new[] { nameof(CompactMetrics), nameof(Metrics) })
+                {
+                    if (root[key] is not JsonArray values) continue;
+                    for (int i = values.Count - 1; i >= 0; i--)
+                    {
+                        if (values[i]?.GetValueKind() == JsonValueKind.String) continue;
+                        if (key == nameof(CompactMetrics)) values[i] = null; // preserve slot positions
+                        else values.RemoveAt(i);
+                    }
+                }
+                RemoveInvalidFields<PanelAppearance>(root[nameof(DesktopAppearance)].AsObject());
+                RemoveInvalidFields<PanelAppearance>(root[nameof(TaskbarAppearance)].AsObject());
+                RemoveInvalidFields<Settings>(root);
+                settings = root.Deserialize<Settings>();
+            }
             settings.DesktopAppearance.Normalize();
             settings.TaskbarAppearance.Normalize();
             settings.TaskbarDisplay ??= "";
+            settings.GpuId ??= "";
+            settings.CompactMetrics = StatsOSD.Metrics.ResolveCompact(settings.CompactMetrics);
+            if (Array.IndexOf(SampleIntervals, settings.SampleIntervalMs) < 0) settings.SampleIntervalMs = 1000;
             if (settings.Corner is < 0 or > 3) settings.Corner = 3;
+            settings.PositionMode = string.Equals(settings.PositionMode, "free", StringComparison.OrdinalIgnoreCase)
+                ? "free" : "corner";
             string preset = settings.LayoutPreset?.ToLowerInvariant();
             settings.LayoutPreset = preset is "mini" or "detailed" ? preset : "standard";
             return settings;
+        }
+
+        private static void RemoveInvalidFields<T>(JsonObject source)
+        {
+            foreach (var property in JsonSerializerOptions.Default.GetTypeInfo(typeof(T)).Properties)
+            {
+                if (!source.TryGetPropertyValue(property.Name, out var value)) continue;
+                if (value == null) { source.Remove(property.Name); continue; }
+                try { _ = value.Deserialize(property.PropertyType); }
+                catch (JsonException) { source.Remove(property.Name); }
+            }
         }
 
         public void Save()

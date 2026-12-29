@@ -1,0 +1,209 @@
+// Simulate slow hardware only in the isolated demo process.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Reflection;
+using System.Threading;
+using System.Windows.Threading;
+using StatsOSD;
+using WF = System.Windows.Forms;
+
+internal static partial class SettingsMenuProbe
+{
+    internal static volatile Action<SampleHistory> BeforeRead;
+    internal static volatile Action BusyRead;
+
+    private static void PumpUntil(Func<bool> done, int timeoutMs, string message)
+    {
+        if (done()) return;
+        var elapsed = Stopwatch.StartNew();
+        var frame = new DispatcherFrame();
+        // Tests enter the dispatcher at ApplicationIdle. Pump lower-priority work
+        // as well so async calls can return through the captured context.
+        var timer = new DispatcherTimer(DispatcherPriority.SystemIdle) { Interval = TimeSpan.FromMilliseconds(15) };
+        timer.Tick += (_, _) =>
+        {
+            if (done() || elapsed.ElapsedMilliseconds >= timeoutMs) frame.Continue = false;
+        };
+        timer.Start();
+        try { Dispatcher.PushFrame(frame); }
+        finally { timer.Stop(); }
+        Require(done(), message);
+    }
+
+    private static void CheckSlowSampler(App app)
+    {
+        var sampler = Field<Timer>(app, "_sampler");
+        app.SetSampleInterval(5000);
+        sampler.Change(Timeout.Infinite, Timeout.Infinite);
+        var old = app.History;
+        using var reading = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var skipped = new ManualResetEventSlim();
+        int newReads = 0;
+        try
+        {
+            lock (Field<object>(app, "_sensorGate"))
+            {
+                BeforeRead = history =>
+                {
+                    if (history != old) { Interlocked.Increment(ref newReads); return; }
+                    reading.Set();
+                    release.Wait(7000);
+                };
+            }
+            sampler.Change(0, 5000);
+            PumpUntil(() => reading.IsSet, 2500, "The old session did not start a read");
+            BusyRead = skipped.Set;
+            app.SetGpu("demo");
+            PumpUntil(() => skipped.IsSet, 2500, "A new timer callback must skip a busy sensor");
+            Require(app.CurrentReading == null && app.History != old, "Old reading crossed the session boundary");
+            release.Set();
+            PumpUntil(() => app.CurrentReading != null && app.CurrentReading == app.History.Latest,
+                2200, "A busy driver delayed the first new reading by a full sampling period");
+            Require(newReads == 1 && app.CurrentReading.Devices.Gpu.Id == "demo", "Unexpected retry or GPU");
+        }
+        finally
+        {
+            release.Set();
+            lock (Field<object>(app, "_sensorGate")) { BeforeRead = null; BusyRead = null; }
+            app.SetGpu("");
+            app.SetSampleInterval(1000);
+        }
+        Console.WriteLine("PASS slow driver, skipped timer callback and immediate fresh reading");
+    }
+
+    private static void CheckTrayClicks(App app)
+    {
+        var tray = Field<WF.NotifyIcon>(app, "_tray");
+        var click = Field<DispatcherTimer>(app, "_trayClickTimer");
+        var overlay = Field<OverlayWindow>(app, "_overlay");
+        MonitorWindow Center() => Field<MonitorWindow>(app, "_center");
+        void Mouse(string name, WF.MouseButtons button, int count)
+        {
+            var method = typeof(WF.NotifyIcon).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic);
+            method.Invoke(tray, new object[] { new WF.MouseEventArgs(button, count, 0, 0, 0) });
+        }
+        Require(!overlay.IsVisible && Center() == null, "Unexpected initial tray state");
+        Mouse("OnMouseClick", WF.MouseButtons.Right, 1);
+        Require(!click.IsEnabled, "Right-click scheduled the center");
+        Mouse("OnMouseClick", WF.MouseButtons.Left, 1);
+        Mouse("OnMouseDoubleClick", WF.MouseButtons.Left, 2);
+        Require(overlay.IsVisible && !click.IsEnabled && Center() == null, "Double click also opened the center");
+        app.ToggleVisible();
+        Mouse("OnMouseClick", WF.MouseButtons.Left, 1);
+        PumpUntil(() => Center()?.Visible == true, WF.SystemInformation.DoubleClickTime + 2000,
+            "Single tray click did not open the center");
+        Require(!overlay.IsVisible && !click.IsEnabled, "Single click toggled the overlay or retained a timer");
+        var center = Center();
+        lock (Field<object>(app, "_sensorGate"))
+        {
+            string old = center.Reading.Text;
+            center.WindowState = WF.FormWindowState.Minimized;
+            var sample = app.CurrentReading.Clone();
+            sample.CpuTemp = 63;
+            sample.CollectedAt = Environment.TickCount64;
+            app.History.Record(sample);
+            typeof(App).GetMethod("OnTick", BindingFlags.NonPublic | BindingFlags.Instance)
+                .Invoke(app, new object[] { null, EventArgs.Empty });
+            Require(center.Reading.Text == old && app.CurrentReading == sample, "Minimized center continued painting");
+            center.WindowState = WF.FormWindowState.Normal;
+            Require(center.Reading.Text == "63 °C", "Restoring the center did not catch up with the sampler");
+        }
+        center.Close();
+        Console.WriteLine("PASS single, double and right tray click routing, minimize and restore");
+    }
+
+    private static void CheckSmallViewport(MonitorWindow window)
+    {
+        int Px(int value) => (int)Math.Round(value * window.DeviceDpi / 96d);
+        var initialSize = window.ClientSize;
+        var initialMinimum = window.MinimumSize;
+        // Reproduce the available client area of a small high-DPI desktop
+        // without changing Windows scaling or the resolution of the display.
+        var smallArea = new Rectangle(-Px(670), 0, Px(670), Px(420));
+        window.FitToWorkArea(smallArea);
+        Require(window.Width <= smallArea.Width && window.Height <= smallArea.Height,
+            "Window larger than the available desktop");
+        foreach (var page in new[] { CenterPage.Desktop, CenterPage.Taskbar, CenterPage.Sampling, CenterPage.Overview })
+        {
+            window.Navigate(page);
+            window.PerformLayout();
+            WF.Control last = page switch
+            {
+                CenterPage.Sampling => window.SharedMetrics.Find(check => (string)check.Tag == "gpu.fan"),
+                CenterPage.Overview => window.DeviceList,
+                _ => window.CurrentPanel.AlphaValue
+            };
+            var host = (WF.Panel)last.Parent.Parent;
+            host.ScrollControlIntoView(last);
+            var rect = host.RectangleToClient(last.RectangleToScreen(last.ClientRectangle));
+            Require(rect.Bottom <= host.ClientSize.Height + 1 && rect.Top >= -1 &&
+                (rect.Width > host.ClientSize.Width || rect.Right <= host.ClientSize.Width + 1),
+                $"Cannot reach the last control on {page} in a small work area: {rect} inside {host.ClientSize}");
+        }
+        window.MinimumSize = initialMinimum;
+        window.ClientSize = initialSize;
+        window.PerformLayout();
+        var normal = (WF.Panel)window.DeviceList.Parent.Parent;
+        Require(normal.AutoScrollPosition == Point.Empty && !normal.HorizontalScroll.Visible && !normal.VerticalScroll.Visible,
+            "Scrollbars remained after restoring the normal window size");
+        Console.WriteLine("PASS access to all four pages at reduced work area and restoration");
+    }
+
+    // Compare both placement algorithms with a simple one-pixel occupancy map.
+    // Include overlapping controls, clipped bounds, negative origins and empty bars.
+    private static void CheckTaskbarSpace()
+    {
+        var random = new Random(61127);
+        int cases = 0;
+        foreach (var vertical in new[] { false, true })
+        foreach (var dpi in new[] { 1d, 1.25, 1.5, 1.75, 2.0, 2.5 })
+        foreach (var font in App.FontScales)
+        for (int trial = 0; trial < 60; trial++)
+        {
+            int length = random.Next(140, 3020), cross = random.Next(28, 128);
+            var bar = new Rectangle(random.Next(-3000, 2000), random.Next(-2000, 1800),
+                vertical ? cross : length, vertical ? length : cross);
+            var occupied = new List<Rectangle>();
+            var blocked = new bool[length];
+            for (int i = 0; i < trial % 21; i++)
+            {
+                int start = random.Next(-160, length + 1), size = random.Next(1, 320);
+                occupied.Add(vertical
+                    ? new Rectangle(bar.X, bar.Y + start, cross, size)
+                    : new Rectangle(bar.X + start, bar.Y, size, cross));
+                for (int k = Math.Max(0, start); k < Math.Min(length, start + size); k++) blocked[k] = true;
+            }
+            int gap = 0, largest = 0, padding = (int)Math.Ceiling(4 * dpi);
+            foreach (bool taken in blocked)
+            {
+                gap = taken ? 0 : gap + 1;
+                largest = Math.Max(largest, gap);
+            }
+            void Validate(Rectangle slot, bool fits)
+            {
+                cases++;
+                Require(slot.IsEmpty == !fits, $"Wrong availability on placement {cases}: {slot} on {bar}");
+                if (slot.IsEmpty) return;
+                int start = vertical ? slot.Top : slot.Left;
+                int end = vertical ? slot.Bottom : slot.Right;
+                Require(new Rectangle(Point.Empty, bar.Size).Contains(slot) && start >= padding && end + padding <= length,
+                    $"Taskbar placement outside padded bounds: {slot} on {bar}");
+                for (int k = start - padding; k < end + padding; k++)
+                    Require(!blocked[k], "Taskbar panel obscured a button");
+            }
+            double cell = 45 + trial % 44;
+            double needed = Math.Ceiling((vertical ? 102 : cell * 3) * dpi * font);
+            Validate(TaskbarLayout.FindSpace(bar, occupied, vertical, dpi, font, cell), largest - 2 * padding >= needed);
+            var sizes = new TaskbarLayout.CardSizes(new(315 * font, 36 * font), new(79 * font, 136 * font), 10 * font);
+            double minimum = 8 / sizes.ReadingFontSize;
+            double span = (vertical ? sizes.Vertical.Height : sizes.Horizontal.Width) * dpi;
+            double depth = (vertical ? sizes.Vertical.Width : sizes.Horizontal.Height) * dpi;
+            Validate(TaskbarLayout.FindDetailedSpace(bar, occupied, vertical, dpi, sizes),
+                largest - 2 * padding >= span * minimum - 1e-8 && cross >= depth * minimum - 1e-8);
+        }
+        Console.WriteLine($"PASS {cases} taskbar slots, occupied buttons, mixed DPI and negative coordinates");
+    }
+}

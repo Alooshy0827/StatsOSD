@@ -184,8 +184,7 @@ namespace StatsOSD
             }
             else
             {
-                string template = metric.Kind is MetricKind.CpuTemp or MetricKind.GpuTemp ? "888" : metric.WidthSample;
-                text.ReserveReadingSpace(template, OverlayWindow.DisplaySuffix(metric));
+                text.ReserveReadingSpace(metric.WidthSample, OverlayWindow.DisplaySuffix(metric));
             }
             _cells.Add(cell);
             return text;
@@ -209,18 +208,21 @@ namespace StatsOSD
 
         private void UpdateValues()
         {
-            _osd.UpdateCells(_cells, _sample, false);
+            OverlayWindow.UpdateCells(_cells, _sample);
             if (_memoryTotal == null) return;
 
             var metric = _memoryCell.Def;
             var used = _sample?.MemUsedGb;
             var total = _sample?.MemTotalGb;
             bool hasUsed = used.HasValue && double.IsFinite(used.Value);
-            bool hasPair = hasUsed && total.HasValue && double.IsFinite(total.Value);
+            bool hasPair = hasUsed && total is > 0 && double.IsFinite(total.Value);
             string unit = OverlayWindow.DisplaySuffix(metric);
             var usedText = _memoryCell.Value;
             usedText.Text = Metrics.Format(metric, used);
             usedText.Suffix = hasPair ? " /" : hasUsed ? unit : "";
+            // Empty OutlinedText renders "--". Hide the line without collapsing its
+            // reserved height until the total becomes available again.
+            _memoryTotal.Visibility = hasPair ? Visibility.Visible : Visibility.Hidden;
             _memoryTotal.Text = hasPair ? Metrics.Format(metric, total) : "";
             _memoryTotal.Suffix = hasPair ? unit : "";
             usedText.TextBrush = _memoryTotal.TextBrush = OverlayWindow.ColorFor(metric, hasUsed ? used : null);

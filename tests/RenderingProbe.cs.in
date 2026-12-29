@@ -1,0 +1,102 @@
+// Off-screen redraw test for v1.5 and later. No hardware access, taskbar changes or settings writes.
+using System;
+using System.Diagnostics;
+using System.Reflection;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using StatsOSD;
+
+internal static class RenderingProbe
+{
+    private const BindingFlags Members = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+    [STAThread]
+    private static void Main()
+    {
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        var assembly = typeof(App).Assembly;
+        Console.WriteLine($"StatsOSD {assembly.GetName().Version} / UI thread allocations with outlines, 120% font");
+        var config = new Settings { Metrics = Metrics.DefaultSelection(), LayoutPreset = "standard" };
+        config.DesktopAppearance.FontScale = config.TaskbarAppearance.FontScale = 1.2;
+        var desktop = new OverlayWindow();
+        desktop.ApplyConfig(config);
+        desktop.SetVendors("Intel", "NVIDIA");
+        desktop.SetModels("Ultra 9 275HX", "RTX 5080 Laptop", "DDR5 5600");
+        typeof(OverlayWindow).GetMethod("PrepareDesktopContent", Members).Invoke(desktop, null);
+        var table = new StackPanel { Orientation = Orientation.Horizontal };
+        var tableType = assembly.GetType("StatsOSD.TaskbarTable", true);
+        using var cards = (IDisposable)Activator.CreateInstance(tableType, Members, null, new object[] { desktop, table }, null);
+        var detailed = tableType.GetMethod("Update", Members).CreateDelegate<Action<Sample>>(cards);
+
+        var type = assembly.GetType("StatsOSD.TaskbarReadings", true);
+        using var panel = (IDisposable)Activator.CreateInstance(type, true);
+        type.GetMethod("ApplyAppearance", Members).Invoke(panel, new object[] { desktop });
+        var root = (Border)type.GetField("_panel", Members).GetValue(panel);
+        Action<Sample> compact;
+        if (assembly.GetType("StatsOSD.CompactStrip") is Type stripType)
+        {
+            var strip = Activator.CreateInstance(stripType, true);
+            stripType.GetMethod("Configure", Members).Invoke(strip, new object[] { desktop });
+            compact = stripType.GetMethod("Update", Members).CreateDelegate<Action<Sample>>(strip);
+            root.Child = (UIElement)strip;
+        }
+        else
+        {
+            var grid = (UniformGrid)root.Child;
+            grid.Rows = 1;
+            grid.Columns = 3;
+            compact = type.GetMethod("UpdateCompact", Members).CreateDelegate<Action<Sample>>(panel);
+        }
+        foreach (bool varied in new[] { false, true })
+        {
+            Console.WriteLine(varied ? "Wide ranges" : "Repeating values");
+            Measure("compact", root, compact, varied);
+            Measure("detailed", table, detailed, varied);
+            Measure("desktop", (FrameworkElement)desktop.FindName("Card"), desktop.Update, varied);
+        }
+        desktop.Close();
+        app.Shutdown();
+    }
+
+    private static void Measure(string name, FrameworkElement root, Action<Sample> update, bool varied)
+    {
+        var image = new RenderTargetBitmap(520, 136, 96, 96, PixelFormats.Pbgra32);
+        var sample = new Sample { MemTotalGb = 32 };
+        var limit = new Size(double.PositiveInfinity, double.PositiveInfinity);
+        void Frame(int n)
+        {
+            int i = varied ? n * 29 % 1433 : n;
+            sample.CpuTemp = varied ? 39 + i % 54 : 57 + i % 7;
+            sample.CpuLoad = varied ? i % 100 : 7 + i % 6;
+            sample.CpuPower = varied ? i % 186 : 9 + i % 9;
+            sample.GpuTemp = varied ? 40 + i * 7 % 48 : 42 + i % 4;
+            sample.GpuPower = varied ? i % 310 : i % 2 == 0 ? 88 : 107;
+            sample.GpuLoad = varied ? i % 95 : 2 + i % 4;
+            sample.MemUsedGb = varied ? 12 + i % 45 * .1 : 14 + i % 5 * .1;
+            sample.MemPercent = varied ? 42 + i % 9 : 39 + i % 3;
+            update(sample);
+            root.Measure(limit);
+            root.Arrange(new Rect(root.DesiredSize));
+            root.UpdateLayout();
+            image.Render(root);
+        }
+        for (int i = 0; i < 50; i++) Frame(i);
+        const int frames = 480;
+        using var process = Process.GetCurrentProcess();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        var cpu = process.TotalProcessorTime;
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        var timer = Stopwatch.StartNew();
+        for (int i = 0; i < frames; i++) Frame(i);
+        timer.Stop();
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+        process.Refresh();
+        double cpuPerFrame = (process.TotalProcessorTime - cpu).TotalMilliseconds / frames;
+        Console.WriteLine($"{name,-9} {frames} frames / {bytes / 1024d / frames:F2} KiB/frame / {timer.Elapsed.TotalMilliseconds / frames:F2} ms/frame / {cpuPerFrame:F2} CPU ms/frame");
+    }
+}

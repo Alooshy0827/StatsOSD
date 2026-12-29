@@ -66,7 +66,7 @@ namespace StatsOSD
             return ReadShellBounds(CurrentTaskbar()) is ShellBounds shell ? LocateOn(shell, fontScale, cards) : null;
         }
 
-        internal static TaskbarLayout LocateOn(ShellBounds shell, double fontScale, CardSizes? cards)
+        internal static TaskbarLayout LocateOn(ShellBounds shell, double fontScale, CardSizes? cards, double cellWidth = 45)
         {
             var (host, barBounds, trayBounds, dpi) = shell;
             bool vertical = shell.Vertical;
@@ -94,7 +94,7 @@ namespace StatsOSD
             double dpiScale = dpi / 96.0;
             Rectangle area = cards.HasValue
                 ? FindDetailedSpace(barBounds, occupied, vertical, dpiScale, cards.Value)
-                : FindSpace(barBounds, occupied, vertical, dpiScale, fontScale);
+                : FindSpace(barBounds, occupied, vertical, dpiScale, fontScale, cellWidth);
             return FromPhysicalSlot(host, area, vertical, barBounds.Location);
         }
 
@@ -109,15 +109,22 @@ namespace StatsOSD
         // Win32 positions child windows in client coordinates, which can be mirrored in RTL shells.
         private static Rectangle ToClientBounds(IntPtr host, NativeRect screen)
         {
-            MapWindowPoints(IntPtr.Zero, host, ref screen, 2);
+            // Zero is also the correct translation for a taskbar at the origin.
+            // A failed conversion during Explorer restart must not be used as
+            // client coordinates. The panel will close and retry on the next tick.
+            if (MapWindowPoints(IntPtr.Zero, host, ref screen, 2) == 0)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                if (error != 0) throw new Win32Exception(error);
+            }
             return screen.ToRectangle();
         }
 
         // Return physical pixels relative to the taskbar. Prefer the last free interval before the tray.
-        internal static Rectangle FindSpace(Rectangle bar, List<Rectangle> occupied, bool vertical, double scale, double fontScale)
+        internal static Rectangle FindSpace(Rectangle bar, List<Rectangle> occupied, bool vertical, double scale, double fontScale, double cellWidth = 45)
         {
-            double length = Math.Ceiling((vertical ? 102 : 135) * scale * fontScale);
-            double thickness = Math.Min(vertical ? bar.Width : bar.Height, Math.Ceiling((vertical ? 48 : 34) * scale * fontScale));
+            double length = Math.Ceiling((vertical ? 102 : 3 * cellWidth) * scale * fontScale);
+            double thickness = Math.Min(vertical ? bar.Width : bar.Height, Math.Ceiling((vertical ? cellWidth + 3 : 34) * scale * fontScale));
             return FitInTaskbar(bar, occupied, vertical, scale, length, thickness, 1);
         }
 
@@ -199,7 +206,7 @@ namespace StatsOSD
         private static extern bool IsWindowVisible(IntPtr handle);
         [DllImport("user32.dll")]
         private static extern IntPtr GetWindow(IntPtr handle, uint command);
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         private static extern int MapWindowPoints(IntPtr from, IntPtr to, ref NativeRect rect, uint points);
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr handle, IntPtr insertAfter, int x, int y, int w, int h, uint flags);

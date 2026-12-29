@@ -370,7 +370,17 @@ namespace StatsOSD
         public OverlayWindow()
         {
             InitializeComponent();
-            IsVisibleChanged += (s, e) => { if (IsVisible) PrepareDesktopContent(); };
+            IsVisibleChanged += (s, e) =>
+            {
+                if (IsVisible) PrepareDesktopContent();
+                else
+                {
+                    // Keep only the last sample while hidden; release all per-reading geometry.
+                    _desktopContentRequested = false;
+                    RowsPanel.Children.Clear();
+                    _cells.Clear();
+                }
+            };
             SizeChanged += (s, e) => { if (!_freeMode) ApplyCorner(); };
             LocationChanged += (s, e) => UpdateWidthLimit();
             DpiChanged += (s, e) => UpdateWidthLimit();
@@ -395,11 +405,17 @@ namespace StatsOSD
         {
             IntPtr h = new WindowInteropHelper(this).Handle;
             if (h == IntPtr.Zero) return;
-            int ex = GetWindowLong(h, GWL_EXSTYLE);
-            ex |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            int previous = GetWindowLong(h, GWL_EXSTYLE);
+            if (previous == 0 && Marshal.GetLastPInvokeError() != 0)
+            {
+                App.Log("overlay style read failed: " + Marshal.GetLastPInvokeError());
+                return;
+            }
+            int ex = previous | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             if (_passthrough && !_dragMode) ex |= WS_EX_TRANSPARENT;
             else ex &= ~WS_EX_TRANSPARENT;
-            SetWindowLong(h, GWL_EXSTYLE, ex);
+            if (previous != ex && SetWindowLong(h, GWL_EXSTYLE, ex) == 0 && Marshal.GetLastPInvokeError() != 0)
+                App.Log("overlay style write failed: " + Marshal.GetLastPInvokeError());
         }
 
         protected override void OnContentRendered(EventArgs e)
@@ -447,17 +463,14 @@ namespace StatsOSD
         private static readonly PanelAppearance InitialAppearance = new() { TextOutline = false };
         private PanelAppearance DesktopAppearance => _cfg?.DesktopAppearance ?? InitialAppearance;
         internal PanelAppearance TaskbarAppearance => _cfg?.TaskbarAppearance ?? InitialAppearance;
+        internal string[] CompactMetricIds => _cfg?.CompactMetrics ?? Metrics.DefaultCompact();
         internal List<MetricDef> SelectedMetrics => Metrics.Resolve(_cfg?.Metrics);
         private bool _desktopContentRequested;
         private Sample _lastSample;
         private readonly List<Cell> _cells = new List<Cell>();
 
-        private bool _standardLayout;
         internal event Action StandardContentChanged;
         internal event Action StandardBackgroundChanged;
-
-        private readonly List<ColumnDefinition> _detailCols = new List<ColumnDefinition>();
-        private readonly List<OutlinedText> _detailVals = new List<OutlinedText>();
 
         /// <summary>文字描边画笔（关闭时返回 null）——由 OutlinedText 用几何轮廓描线实现</summary>
         internal Brush OutlineBrush
@@ -482,7 +495,6 @@ namespace StatsOSD
 
         private double Scale => DesktopAppearance.FontScale;
         private string FontName => DesktopAppearance.FontFamily;
-        private double ValueFontSize => 19 * Scale * 0.68;
         private FontWeight DisplayTextWeight => DesktopAppearance.TextBold ? FontWeights.Bold : FontWeights.Normal;
         // 粗体的笔画已经更宽，收细外缘以保留数字和单位的字腔。
         private static double StrokeScale(PanelAppearance appearance) => appearance.FontScale * (appearance.TextBold ? 0.75 : 1.0);
@@ -521,14 +533,11 @@ namespace StatsOSD
             Warn.Effect = DragHint.Effect = OutlineOrNull;
             RowsPanel.Children.Clear();
             _cells.Clear();
-            _detailCols.Clear();
-            _detailVals.Clear();
             if (_cfg == null) return;
 
             RowsPanel.Orientation = _cfg.ArrangeGroupsHorizontally ? Orientation.Horizontal : Orientation.Vertical;
             List<MetricDef> metrics = SelectedMetrics;
             string preset = (_cfg.LayoutPreset ?? "standard").ToLowerInvariant();
-            _standardLayout = preset != "mini" && preset != "detailed";
             double baseSize = 19 * Scale;
 
             if (preset == "mini") BuildMini(metrics);
@@ -588,14 +597,18 @@ namespace StatsOSD
             catch { return fontSize * 3; }
         }
 
-        /// <summary>最宽数值文本（含单位）的预估宽度</summary>
-        private double ValueWidth(MetricDef def, double valueSize, double smallScale)
+        private OutlinedText CreateReading(MetricDef metric)
         {
-            string sample = string.IsNullOrEmpty(def.WidthSample) ? "888" : def.WidthSample;
-            double w = MeasureText(sample, valueSize);
-            string suffix = DisplaySuffix(def);
-            if (suffix.Length > 0) w += MeasureText(suffix, valueSize * smallScale);
-            return w;
+            var text = new OutlinedText
+            {
+                Tag = metric.Id,
+                Alignment = TextAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            StyleMetricText(text, label: false);
+            text.ReserveReadingSpace(metric.WidthSample, DisplaySuffix(metric));
+            _cells.Add(new Cell { Def = metric, Value = text });
+            return text;
         }
 
         internal static string DisplaySuffix(MetricDef def)
@@ -608,8 +621,6 @@ namespace StatsOSD
         private void BuildStandard(List<MetricDef> metrics, double baseSize)
         {
             List<List<MetricDef>> groups = GroupByOrder(metrics);
-            double valueSize = ValueFontSize;
-
             foreach (List<MetricDef> group in groups)
             {
                 var row = new StackPanel
@@ -627,21 +638,11 @@ namespace StatsOSD
                 }
                 content.Children.Add(row);
 
-                bool first = true;
-                for (int i = 0; i < group.Count; i++)
+                foreach (MetricDef metric in group)
                 {
-                    MetricDef def = group[i];
-                    var tb = new OutlinedText
-                    {
-                        Alignment = TextAlignment.Left,
-                        Margin = new Thickness(first ? 0 : 6 * Scale, 0, 0, 0),
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    StyleMetricText(tb, label: false);
-                    tb.Width = Math.Max(ValueWidth(def, valueSize, 0.78) + 3 * Scale, 22 * Scale);
-                    _cells.Add(new Cell { Def = def, Value = tb });
-                    row.Children.Add(tb);
-                    first = false;
+                    var reading = CreateReading(metric);
+                    if (row.Children.Count > 0) reading.Margin = new Thickness(5 * Scale, 0, 0, 0);
+                    row.Children.Add(reading);
                 }
                 AddGroup(RowsPanel, group[0].Group, content, new Thickness(7 * Scale, 4 * Scale, 7 * Scale, 4 * Scale));
             }
@@ -657,13 +658,7 @@ namespace StatsOSD
                 if (def == null) def = group[0];
 
                 // 迷你布局不再显示分组名（色块本身即分组标识）
-                var tb = new OutlinedText
-                {
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                StyleMetricText(tb, label: false);
-                _cells.Add(new Cell { Def = def, Value = tb });
-                AddGroup(RowsPanel, def.Group, tb, new Thickness(6 * Scale, 3 * Scale, 6 * Scale, 3 * Scale));
+                AddGroup(RowsPanel, def.Group, CreateReading(def), new Thickness(6 * Scale, 3 * Scale, 6 * Scale, 3 * Scale));
             }
         }
 
@@ -683,11 +678,6 @@ namespace StatsOSD
         private void BuildDetailed(List<MetricDef> metrics, double baseSize)
         {
             double nameWidth = MeasureNameWidth(metrics);
-            // 数值列用实测最坏宽度（星号列在 SizeToContent 下会塌成 0 宽，导致数值压到名称上）
-            double detailedValueSize = ValueFontSize;
-            double valWidth = 0;
-            foreach (MetricDef d in metrics) valWidth = Math.Max(valWidth, ValueWidth(d, detailedValueSize, 0.78));
-            valWidth = Math.Max(valWidth + 3 * Scale, 40 * Scale);
             // 按分组归并后渲染：同一硬件的型号行只出现一次（配置里的指标顺序可能是交叉的）
             foreach (List<MetricDef> group in GroupByOrder(metrics))
             {
@@ -704,10 +694,7 @@ namespace StatsOSD
                 {
                     var grid = new Grid();
                     grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(nameWidth) });
-                    // 数值列宽 = 最坏数值宽度 + 右侧留白（留白必须计入列宽，否则内容会溢出被裁）
-                    var valCol = new ColumnDefinition { Width = new GridLength(valWidth + 14 * Scale) };
-                    grid.ColumnDefinitions.Add(valCol);
-                    _detailCols.Add(valCol);
+                    grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, SharedSizeGroup = "Readings" });
 
                     var nameRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6 * Scale, 2 * Scale, 0, 2 * Scale) };
                     var name = new OutlinedText
@@ -719,19 +706,9 @@ namespace StatsOSD
                     nameRow.Children.Add(name);
                     Grid.SetColumn(nameRow, 0);
 
-                    var val = new OutlinedText
-                    {
-                        Alignment = TextAlignment.Left,
-                        Width = valWidth,
-                        HorizontalAlignment = HorizontalAlignment.Left,
-                        Margin = new Thickness(0, 2 * Scale, 14 * Scale, 2 * Scale),
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    StyleMetricText(val, label: false);
+                    var val = CreateReading(def);
+                    val.Margin = new Thickness(0, 2 * Scale, 10 * Scale, 2 * Scale);
                     Grid.SetColumn(val, 1);
-                    _detailVals.Add(val);
-
-                    _cells.Add(new Cell { Def = def, Value = val });
                     grid.Children.Add(nameRow);
                     grid.Children.Add(val);
                     content.Children.Add(grid);
@@ -744,8 +721,7 @@ namespace StatsOSD
         {
             _lastSample = s;
             if (!_desktopContentRequested) return;
-            if (UpdateCells(_cells, s, _standardLayout) && _detailVals.Count > 0)
-                ApplyDetailedWidths();
+            UpdateCells(_cells, s);
 
             // 提示
             if (!string.IsNullOrEmpty(s?.Warn))
@@ -760,9 +736,8 @@ namespace StatsOSD
 
         }
 
-        internal bool UpdateCells(List<Cell> cells, Sample sample, bool fitIndividually)
+        internal static void UpdateCells(List<Cell> cells, Sample sample)
         {
-            bool changed = false;
             foreach (Cell cell in cells)
             {
                 var metric = cell.Def;
@@ -775,31 +750,7 @@ namespace StatsOSD
                 if (text.Text == number && text.Suffix == suffix) continue;
                 text.Text = number;
                 text.Suffix = suffix;
-                if (fitIndividually) SetCellWidth(text, text.ContentWidth + 3 * Scale);
-                changed = true;
             }
-            return changed;
-        }
-
-        private void ApplyDetailedWidths()
-        {
-            double max = 0;
-            foreach (OutlinedText t in _detailVals) max = Math.Max(max, t.ContentWidth);
-            double want = max + 3 * Scale;
-            foreach (OutlinedText t in _detailVals) SetCellWidth(t, want);
-            foreach (ColumnDefinition cd in _detailCols)
-            {
-                double colWant = want + 14 * Scale;
-                if (Math.Abs(cd.Width.Value - colWant) > 1) cd.Width = new GridLength(colWant);
-            }
-        }
-
-        private void SetCellWidth(OutlinedText t, double want)
-        {
-            bool grow = want > t.Width + 0.5;
-            bool shrink = want < t.Width - 2 * Scale;
-            if (!grow && !shrink) return;
-            t.Width = want;
         }
 
         private static double? SafeGet(MetricDef def, Sample s)
@@ -878,10 +829,10 @@ namespace StatsOSD
             return brush;
         }
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 
         [DllImport("user32.dll")]

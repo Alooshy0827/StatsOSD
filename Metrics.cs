@@ -53,16 +53,16 @@ namespace StatsOSD
         public static readonly List<MetricDef> All = new List<MetricDef>
         {
             // ---- CPU ----
-            W(M("cpu.temp",    "CPU",  "CPU 温度", "°C",  0, CValue, MetricKind.CpuTemp, MetricStyle.Primary,   s => s.CpuTemp), "88"),
+            W(M("cpu.temp",    "CPU",  "CPU 温度", "°C",  0, CValue, MetricKind.CpuTemp, MetricStyle.Primary,   s => s.CpuTemp), "888"),
             W(M("cpu.power",   "CPU",  "CPU 功耗", "W",   0, CPower, MetricKind.Normal,  MetricStyle.Secondary, s => s.CpuPower), "888"),
             W(M("cpu.load",    "CPU",  "CPU 占用", "%",   0, CLoad1, MetricKind.Normal,  MetricStyle.Secondary, s => s.CpuLoad), "100"),
             W(M("cpu.clock",   "CPU",  "CPU 频率", "MHz", 0, CMisc,  MetricKind.Normal,  MetricStyle.Secondary, s => s.CpuClock), "8888"),
 
             // ---- GPU ----
-            W(M("gpu.temp",    "GPU",  "GPU 温度", "°C",  0, CValue, MetricKind.GpuTemp, MetricStyle.Primary,   s => s.GpuTemp), "88"),
+            W(M("gpu.temp",    "GPU",  "GPU 温度", "°C",  0, CValue, MetricKind.GpuTemp, MetricStyle.Primary,   s => s.GpuTemp), "888"),
             W(M("gpu.power",   "GPU",  "GPU 功耗", "W",   0, CPower, MetricKind.Normal,  MetricStyle.Secondary, s => s.GpuPower), "888"),
             W(M("gpu.load",    "GPU",  "GPU 占用", "%",   0, CLoad2, MetricKind.Normal,  MetricStyle.Secondary, s => s.GpuLoad), "100"),
-            W(M("gpu.hotspot", "GPU",  "GPU 热点", "°C",  0, CMisc,  MetricKind.GpuTemp, MetricStyle.Secondary, s => s.GpuHotspot), "88"),
+            W(M("gpu.hotspot", "GPU",  "GPU 热点", "°C",  0, CMisc,  MetricKind.GpuTemp, MetricStyle.Secondary, s => s.GpuHotspot), "888"),
             W(M("gpu.clock",   "GPU",  "GPU 频率", "MHz", 0, CMisc,  MetricKind.Normal,  MetricStyle.Secondary, s => s.GpuClock), "8888"),
             W(M("gpu.vram",    "GPU",  "显存占用", "MB",  0, CMisc,  MetricKind.Normal,  MetricStyle.Secondary, s => s.GpuVram), "88888"),
             W(M("gpu.fan",     "GPU",  "GPU 风扇", "%",   0, CMisc,  MetricKind.Normal,  MetricStyle.Secondary, s => s.GpuFan), "100"),
@@ -102,11 +102,55 @@ namespace StatsOSD
         private static string MemUsedTotal(Sample s)
         {
             if (s.MemUsedGb is not double used || !double.IsFinite(used)) return "--";
-            if (s.MemTotalGb is not double total || !double.IsFinite(total)) return used.ToString("0.#");
+            if (s.MemTotalGb is not double total || !double.IsFinite(total) || total <= 0) return used.ToString("0.#");
             return $"{used:0.#}/{total:0.#}";
         }
 
         internal static string TaskbarLabel(string group) => group.ToUpperInvariant();
+
+        internal static string ShortName(MetricDef metric) => metric.Id switch
+        {
+            "mem.used" => "已用内存",
+            "mem.percent" => "内存占用率",
+            "gpu.vram" => "显存占用",
+            _ => metric.Name
+        };
+
+        internal static string CompactLabel(MetricDef metric) => metric.Id switch
+        {
+            "gpu.vram" => "VRAM",
+            "gpu.fan" => "FAN",
+            "gpu.hotspot" => "HOT",
+            _ => TaskbarLabel(metric.Group)
+        };
+
+        internal static string IndicatorName(MetricDef metric) => metric.Id switch
+        {
+            "mem.used" => "已用容量",
+            "mem.percent" => "占用率",
+            "gpu.vram" => "显存占用",
+            _ => metric.Name.Replace(metric.Group + " ", "")
+        };
+
+        internal static string[] DefaultCompact() => new[] { "cpu.temp", "gpu.temp", "mem.percent" };
+
+        // Keep valid slots in place even if one ID was removed or a settings file was hand-edited.
+        internal static string[] ResolveCompact(IReadOnlyList<string> ids)
+        {
+            var defaults = DefaultCompact();
+            var slots = new string[defaults.Length];
+            for (int i = 0; i < slots.Length && i < (ids?.Count ?? 0); i++)
+            {
+                var metric = ById(ids[i]);
+                if (metric != null && !slots.Contains(metric.Id)) slots[i] = metric.Id;
+            }
+            for (int i = 0; i < slots.Length; i++)
+            {
+                if (slots[i] != null) continue;
+                slots[i] = !slots.Contains(defaults[i]) ? defaults[i] : defaults.First(id => !slots.Contains(id));
+            }
+            return slots;
+        }
 
         public static MetricDef ById(string id)
         {

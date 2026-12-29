@@ -1,0 +1,142 @@
+// Compiled into the isolated demo fixture by Test-SettingsMenu.ps1.
+using System;
+using System.Linq;
+using System.Reflection;
+using System.Drawing;
+using StatsOSD;
+
+internal static partial class SettingsMenuProbe
+{
+    private static void CheckMonitoringModel()
+    {
+        var migrated = Settings.ReadSettings("""
+            {"CompactMetrics":["GPU.LOAD", "gpu.load", "bad"], "SampleIntervalMs":-8, "GpuId":null}
+            """);
+        Require(migrated.SampleIntervalMs == 1000 && migrated.GpuId == "", "Invalid sampling settings");
+        Require(migrated.CompactMetrics.SequenceEqual(new[] { "gpu.load", "gpu.temp", "mem.percent" }),
+            "Invalid compact slot repair");
+        var partial = Settings.ReadSettings("""
+            {
+              "ShowDesktopOverlay":false, "ShowTaskbarReadings":true, "PositionMode":"FREE",
+              "LayoutPreset":"detailed", "FontScale":1.2, "TaskbarAppearance":{"BackgroundAlpha":"bad","TextBold":true},
+              "SampleIntervalMs":"bad", "GpuId":false, "CompactMetrics":["mem.percent",42,"gpu.temp"],
+              "Metrics":["gpu.power",true,"mem.percent"]
+            }
+            """);
+        Require(!partial.ShowDesktopOverlay && partial.ShowTaskbarReadings && partial.PositionMode == "free" &&
+            partial.LayoutPreset == "detailed" && partial.SampleIntervalMs == 1000 && partial.GpuId == "" &&
+            partial.TaskbarAppearance.TextBold && partial.TaskbarAppearance.FontScale == 1.2 &&
+            partial.TaskbarAppearance.BackgroundAlpha == 50 && partial.DesktopAppearance.FontScale == 1.2 &&
+            partial.CompactMetrics.SequenceEqual(new[] { "mem.percent", "cpu.temp", "gpu.temp" }) &&
+            Metrics.Resolve(partial.Metrics).Select(m => m.Id).SequenceEqual(new[] { "gpu.power", "mem.percent" }),
+            "Malformed fields discarded unrelated saved choices");
+        Require(Metrics.ResolveCompact(new[] { "mem.percent", null, "gpu.temp" }).SequenceEqual(
+            new[] { "mem.percent", "cpu.temp", "gpu.temp" }), "Repair must preserve valid slots");
+        var a = new GpuDevice("card-a", "GPU A", "Intel");
+        var b = new GpuDevice("card-b", "GPU B", "NVIDIA");
+        var gpus = new[] { a, b };
+        Require(SensorDevices.SelectGpu(gpus, "CARD-B") == 1 && SensorDevices.SelectGpu(gpus, "gone") == 0 &&
+            SensorDevices.SelectGpu(Array.Empty<GpuDevice>(), "") == -1, "GPU selection / disconnect");
+        var history = new SampleHistory("");
+        var devices = new SensorDevices("CPU", "Intel", "DDR5", gpus, a);
+        for (int i = 0; i <= 200; i++)
+            history.Record(new Sample { Devices = devices, CollectedAt = i * 500, CpuLoad = i % 100 });
+        var samples = history.Snapshot(100_000, history.Latest);
+        Require(samples.Length == 121 && samples[0].CollectedAt == 40_000 && history.Latest == samples[^1],
+            "History must use a time window, including both endpoints");
+        for (int i = 1; i <= 300; i++)
+            history.Record(new Sample { Devices = devices, CollectedAt = 100_000 + i });
+        Require(history.Snapshot(100_300, history.Latest).Length <= 128, "History unbounded with rapid interval changes");
+        var previousGpu = history.Latest;
+        history.Record(new Sample { Devices = devices with { Gpu = b }, CollectedAt = 100_500, GpuTemp = 57 });
+        Require(history.Snapshot(100_500, previousGpu).Length == 0 &&
+            history.Snapshot(100_500, history.Latest).Length == 1, "History mixed readings from different GPUs");
+        Require(history.Snapshot(160_501, history.Latest).Length == 0, "Stale readings did not expire");
+        using var chart = new TrendChart();
+        chart.Present(new[] { new Sample { CpuLoad = 4 }, new Sample { CpuLoad = double.NaN },
+            new Sample(), new Sample { CpuLoad = double.PositiveInfinity }, new Sample { CpuLoad = 54 } },
+            1, Metrics.ById("cpu.load"), Color.Lime);
+        Require(chart.Minimum == 4 && chart.Maximum == 54 && chart.Average == 29, "Missing samples distorted statistics");
+        chart.Present(Array.Empty<Sample>(), 2, Metrics.ById("cpu.load"), Color.Lime);
+        Require(chart.Minimum == null && chart.Maximum == null && chart.Average == null, "Empty chart retained statistics");
+        var fallback = MonitorWindow.AvailableMetric(Metrics.ById("cpu.temp"), new Sample { CpuLoad = 7 });
+        Require(fallback.Id == "cpu.load", "Missing temperature fallback");
+        Console.WriteLine("PASS 60s time window, capacity, sensor selection, missing data and configuration repair");
+    }
+
+    private static void CheckMonitoringFlow(App app, MonitorWindow window)
+    {
+        var tick = typeof(App).GetMethod("OnTick", BindingFlags.Instance | BindingFlags.NonPublic);
+        void Present(Sample sample)
+        {
+            if (sample != null) app.History.Record(sample);
+            tick.Invoke(app, new object[] { null, EventArgs.Empty });
+        }
+        // Hold the demo sampling gate only inside this synthetic sequence. The UI must
+        // never wait for the worker. A pending timer callback is allowed to skip one tick.
+        lock (Field<object>(app, "_sensorGate"))
+        {
+            var a = new GpuDevice("first", "Integrated test GPU", "Intel");
+            var b = new GpuDevice("second", "Discrete test GPU", "NVIDIA");
+            var devices = new SensorDevices("CPU", "Intel", "DDR5", new[] { a, b }, a);
+            var first = new Sample { Devices = devices, CollectedAt = Environment.TickCount64, CpuTemp = 50, GpuTemp = 40 };
+            window.Navigate(CenterPage.Sampling);
+            Present(first);
+            Require(window.GpuPicker.Items.Count == 3, "Missing automatic or physical GPU selection");
+            // The worker may skip an intermediate selection. Its next sample can
+            // carry the same descriptor object as before the two changes.
+            window.GpuPicker.SelectedIndex = 2;
+            window.GpuPicker.SelectedIndex = 0;
+            Present(first.Clone());
+            Require(window.GpuPicker.SelectedIndex == 0 && window.GpuStatus.Text.Contains("Integrated") &&
+                app.CurrentReading?.GpuTemp == 40, "GPU status stuck after a rapid selection round trip");
+            var old = app.History;
+            window.GpuPicker.SelectedIndex = 2;
+            Require(app.Config.GpuId == b.Id && app.History != old && app.CurrentReading == null, "GPU switch did not start a clean session");
+            old.Record(first.Clone());
+            Present(null);
+            Require(app.CurrentReading == null, "An old callback replaced the new session");
+            var second = first.Clone();
+            second.Devices = devices with { Gpu = b };
+            second.GpuTemp = 69;
+            Present(second);
+            Require(app.Devices.Gpu == b && window.GpuStatus.Text.Contains("Discrete"), "Wrong GPU name or device");
+            window.Navigate(CenterPage.Overview);
+            window.DeviceList.Items[1].Selected = true;
+            window.MetricPicker.SelectedIndex = Metrics.All.IndexOf(Metrics.ById("gpu.temp"));
+            Require(window.Reading.Text == "69 °C" && window.Plot.Minimum == 69, "Previous GPU leaked into chart");
+            var third = second.Clone();
+            third.GpuTemp = 73;
+            third.CollectedAt += 1;
+            app.History.Record(third);
+            window.UpdateReadings();
+            Require(window.Reading.Text == "69 °C" && window.Plot.Maximum == 69, "Chart advanced before the displayed value");
+            Click(window.PauseButton);
+            Present(null);
+            Require(window.Reading.Text == "69 °C" && app.CurrentReading.GpuTemp == 73, "Chart pause stopped live readings");
+            Click(window.PauseButton);
+            Require(window.Reading.Text == "73 °C" && window.Plot.Average == 71, "Chart did not catch up after pause");
+            window.Navigate(CenterPage.Sampling);
+            var disconnected = third.Clone();
+            disconnected.Devices = devices with { Gpus = new[] { a } };
+            Present(disconnected);
+            Require(window.GpuStatus.Text.Contains("暂用") && window.GpuPicker.Text.Contains("未连接") && app.Config.GpuId == b.Id &&
+                app.History.Snapshot(Environment.TickCount64, app.LastPresented).Length == 1, "Offline GPU fallback lost the saved preference");
+            app.SetGpu("");
+            var timeout = first.Clone();
+            timeout.CollectedAt -= 30_000;
+            Present(timeout);
+            Require(app.SamplingStalled && app.CurrentReading == null, "Watchdog missed a stalled sensor");
+            Present(first);
+            Require(!app.SamplingStalled && app.CurrentReading == first, "Watchdog did not recover");
+            var checks = window.SharedMetrics.ToArray();
+            foreach (var control in checks.Where(c => c.Checked).Skip(1).ToArray()) Click(control);
+            Require(checks.Count(c => c.Checked) == 1 && !checks.Single(c => c.Checked).Enabled,
+                "The final shared metric must stay checked");
+            app.ResetSharedMetrics();
+            Require(checks.Count(c => c.Checked) == Metrics.DefaultSelection().Count && checks.All(c => c.Enabled),
+                "Default metric restore failed");
+        }
+        Console.WriteLine("PASS dual GPU switches, late callback, disconnect, pause, watchdog recovery and shared metric controls");
+    }
+}

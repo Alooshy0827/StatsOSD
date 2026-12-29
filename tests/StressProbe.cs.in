@@ -1,0 +1,145 @@
+// Opt-in tests. Run only in the isolated --demo fixture, on an interactive desktop.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Windows.Interop;
+using System.Windows.Threading;
+using StatsOSD;
+using WF = System.Windows.Forms;
+
+namespace StatsOSD
+{
+    internal sealed partial class MonitorWindow
+    {
+        // Avoid repeatedly activating off-screen windows during the stress loop.
+        protected override bool ShowWithoutActivation => !ShowInTaskbar;
+    }
+}
+
+internal static partial class SettingsMenuProbe
+{
+    [DllImport("user32.dll")]
+    private static extern uint GetGuiResources(IntPtr process, uint flags);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetParent(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Bounds { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hwnd, out Bounds rect);
+
+    private static void CheckStress(App app)
+    {
+        CheckPanelLifecycle(app);
+        using var process = Process.GetCurrentProcess();
+        (long Gdi, long User) Counts() => (GetGuiResources(process.Handle, 0), GetGuiResources(process.Handle, 1));
+        for (int i = 0; i < 5; i++) OpenAndClose(app);
+        FlushWindows();
+        var before = Counts();
+        var windows = new List<WeakReference>();
+        Console.WriteLine($"Handles after warm-up: {before}");
+        for (int batch = 0; batch < 3; batch++)
+        {
+            for (int i = 0; i < 8; i++) windows.Add(OpenAndClose(app));
+            FlushWindows();
+            Console.WriteLine($"Handles after {windows.Count}: {Counts()}");
+        }
+        var after = Counts();
+        int alive = windows.Count(item => item.IsAlive);
+        string delta = $"GDI delta={after.Gdi - before.Gdi}, USER delta={after.User - before.User}, survivors={alive}";
+        Require(alive == 0 && after.Gdi <= before.Gdi + 8 && after.User <= before.User + 8,
+            "Center resources remained after 24 cycles: " + delta);
+        Console.WriteLine("PASS 24 complete center lifetimes, " + delta);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference OpenAndClose(App app)
+    {
+        var screen = WF.SystemInformation.VirtualScreen;
+        using var window = new MonitorWindow(app)
+        {
+            ShowInTaskbar = false,
+            StartPosition = WF.FormStartPosition.Manual,
+            Left = screen.Left - 4000, Top = screen.Top - 4000
+        };
+        window.Navigate(CenterPage.Overview);
+        window.Show();
+        foreach (CenterPage page in Enum.GetValues<CenterPage>())
+        {
+            window.Navigate(page);
+            window.Refresh();
+            window.CurrentPanel?.Preview.Refresh();
+        }
+        window.Close();
+        return new WeakReference(window);
+    }
+
+    private static void FlushWindows()
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.ContextIdle, new Action(() => { }));
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        // Let posted destruction and delayed tooltip work run before sampling.
+        var elapsed = Stopwatch.StartNew();
+        PumpUntil(() => elapsed.ElapsedMilliseconds >= 200, 2000, "Dispatcher did not settle");
+    }
+
+    private static void CheckPanelLifecycle(App app)
+    {
+        var panel = Field<TaskbarReadings>(app, "_taskbarReadings");
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var reader = typeof(TaskbarReadings).GetField("_window", flags);
+        var working = typeof(TaskbarReadings).GetField("_locating", flags);
+        HwndSource Source() => (HwndSource)reader.GetValue(panel);
+        bool Ready() => !(bool)working.GetValue(panel) && Source() is { IsDisposed: false } h && IsWindowVisible(h.Handle);
+        app.SetTaskbarDisplay("");
+        app.SetCompactMetrics(Metrics.DefaultCompact());
+        app.SetTaskbarLayout(false);
+        app.SetTaskbarVisible(true);
+        try
+        {
+            // Interrupt the asynchronous Explorer lookup with layout and visibility changes.
+            for (int i = 0; i < 8; i++)
+            {
+                app.SetTaskbarLayout(i % 2 == 0);
+                app.SetTaskbarVisible(false);
+                app.SetTaskbarVisible(true);
+            }
+            foreach (bool detailed in new[] { false, true, false })
+            {
+                app.SetTaskbarLayout(detailed);
+                try { PumpUntil(Ready, 8000, $"Taskbar did not recover, detailed={detailed}"); }
+                catch
+                {
+                    var fields = new[] { "_enabled", "_locating", "_positionDirty", "_generation", "_host",
+                        "_shell", "_cachedSlot", "_nextPositionCheck", "_lastError" };
+                    Console.Error.WriteLine("Panel state at " + Environment.TickCount64 + ": " +
+                        string.Join(", ", fields.Select(name => name + "=" + typeof(TaskbarReadings).GetField(name, flags).GetValue(panel))));
+                    throw;
+                }
+                var handle = Source().Handle;
+                Require(GetParent(handle) == TaskbarLayout.CurrentTaskbar(), "Panel is not a child of Explorer's taskbar");
+                Require(GetWindowRect(handle, out var initial), "Cannot inspect the taskbar child");
+                foreach (double? n in new double?[] { 9, 99, 100, null, 9 })
+                {
+                    panel.Update(new Sample { CpuTemp = n, GpuTemp = n, CpuLoad = n, GpuLoad = n,
+                        CpuPower = n, GpuPower = n, MemUsedGb = n, MemPercent = n, MemTotalGb = 32 });
+                    ((System.Windows.UIElement)Source().RootVisual).UpdateLayout();
+                    Require(GetWindowRect(handle, out var current) && current.Equals(initial), "Taskbar HWND moved with digit count");
+                }
+            }
+        }
+        finally { app.SetTaskbarVisible(false); }
+        Require(Source() == null && typeof(TaskbarReadings).GetField("_grid", flags).GetValue(panel) == null &&
+            typeof(TaskbarReadings).GetField("_cards", flags).GetValue(panel) == null, "A hidden panel retained visuals");
+        Console.WriteLine("PASS Explorer child, rapid layout changes, fixed screen coordinates and disposal");
+    }
+}

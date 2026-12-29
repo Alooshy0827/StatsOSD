@@ -1,12 +1,30 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using LibreHardwareMonitor.Hardware;
 
 namespace StatsOSD
 {
+    internal sealed record GpuDevice(string Id, string Name, string Vendor);
+
+    // Publish device identity alongside its readings. UI code never reads a driver object.
+    internal sealed record SensorDevices(string CpuName, string CpuVendor, string Memory,
+        GpuDevice[] Gpus, GpuDevice Gpu)
+    {
+        internal static int SelectGpu(GpuDevice[] choices, string preferred)
+        {
+            if (choices.Length == 0) return -1;
+            for (int i = 0; i < choices.Length; i++)
+                if (string.Equals(choices[i].Id, preferred, StringComparison.OrdinalIgnoreCase)) return i;
+            return 0;
+        }
+    }
+
     public sealed class Sample
     {
         internal long CollectedAt;
+        internal int IntervalMs = 1000;
+        internal SensorDevices Devices;
         public double? CpuTemp;
         public double? CpuLoad;
         public double? CpuPower;
@@ -45,6 +63,10 @@ namespace StatsOSD
         private Computer _computer;
         private IHardware _cpu;
         private IHardware _gpu;
+        private IHardware[] _gpus = Array.Empty<IHardware>();
+        private SensorDevices _devices;
+        private string _requestedGpu;
+        private volatile bool _hardwareChanged;
         private volatile bool _opened;
         public bool IsOpen => _opened;
 
@@ -178,24 +200,10 @@ namespace StatsOSD
                     IsStorageEnabled = false
                 };
                 _computer.Open();
-                // Keep the model and every metric on its card tied to the same physical device.
-                foreach (IHardware hw in _computer.Hardware)
-                {
-                    if (hw.HardwareType == HardwareType.Cpu) _cpu ??= hw;
-                    else if (hw.HardwareType == HardwareType.GpuNvidia || hw.HardwareType == HardwareType.GpuAmd ||
-                             hw.HardwareType == HardwareType.GpuIntel) _gpu ??= hw;
-                }
-                CpuName = _cpu?.Name ?? "";
-                GpuName = _gpu?.Name ?? "";
-                CpuVendor = DetectCpuVendor(CpuName);
-                GpuVendor = _gpu?.HardwareType switch
-                {
-                    HardwareType.GpuNvidia => "NVIDIA",
-                    HardwareType.GpuAmd => "AMD",
-                    HardwareType.GpuIntel => "Intel",
-                    _ => ""
-                };
+                _computer.HardwareAdded += OnHardwareChanged;
+                _computer.HardwareRemoved += OnHardwareChanged;
                 MemType = ReadMemoryType();
+                RefreshDevices("");
                 _opened = true;
                 App.Log("sensors open ok: cpuVendor=" + (CpuVendor == "" ? "?" : CpuVendor)
                         + ", gpuVendor=" + (GpuVendor == "" ? "?" : GpuVendor)
@@ -208,7 +216,59 @@ namespace StatsOSD
             }
         }
 
-        public Sample Sample()
+        private void OnHardwareChanged(IHardware hardware) => _hardwareChanged = true;
+
+        private void RefreshDevices(string preferred)
+        {
+            _hardwareChanged = false;
+            IHardware cpu = null;
+            var gpus = new List<IHardware>();
+            var choices = new List<GpuDevice>();
+            // Build the hardware and descriptor lists together. A removal during enumeration
+            // must not leave a partial list paired with the previous sensor snapshot.
+            try
+            {
+                foreach (IHardware hardware in _computer.Hardware)
+                {
+                    if (hardware.HardwareType == HardwareType.Cpu) cpu ??= hardware;
+                    string vendor = hardware.HardwareType switch
+                    {
+                        HardwareType.GpuNvidia => "NVIDIA",
+                        HardwareType.GpuAmd => "AMD",
+                        HardwareType.GpuIntel => "Intel",
+                        _ => null
+                    };
+                    if (vendor == null) continue;
+                    gpus.Add(hardware);
+                    choices.Add(new GpuDevice(hardware.Identifier.ToString(), hardware.Name, vendor));
+                }
+                CpuName = cpu?.Name ?? "";
+            }
+            catch
+            {
+                _hardwareChanged = true;
+                throw;
+            }
+            _cpu = cpu;
+            _gpus = gpus.ToArray();
+            CpuVendor = DetectCpuVendor(CpuName);
+            SelectGpu(choices.ToArray(), preferred);
+        }
+
+        private void SelectGpu(GpuDevice[] choices, string preferred)
+        {
+            int index = SensorDevices.SelectGpu(choices, preferred);
+            _gpu = index < 0 ? null : _gpus[index];
+            var selected = index < 0 ? null : choices[index];
+            GpuName = selected?.Name ?? "";
+            GpuVendor = selected?.Vendor ?? "";
+            _devices = new SensorDevices(CpuName, CpuVendor, MemType, choices, selected);
+            _requestedGpu = preferred;
+        }
+
+        public Sample Sample() => Sample("");
+
+        internal Sample Sample(string preferredGpu)
         {
             var r = new Sample();
             ReadMemory(r);
@@ -218,6 +278,9 @@ namespace StatsOSD
                 return r;
             }
 
+            if (_hardwareChanged) RefreshDevices(preferredGpu);
+            else if (preferredGpu != _requestedGpu) SelectGpu(_devices.Gpus, preferredGpu);
+            r.Devices = _devices;
             ISensor[] cpu = ReadDevice(_cpu, r);
             r.CpuTemp = Pick(cpu, SensorType.Temperature, CpuTemps) ?? HottestCpuTemperature(cpu);
             r.CpuLoad = Pick(cpu, SensorType.Load, CpuLoads, maximumFallback: true);
@@ -377,9 +440,17 @@ namespace StatsOSD
         public void Close()
         {
             _opened = false;
+            if (_computer != null)
+            {
+                _computer.HardwareAdded -= OnHardwareChanged;
+                _computer.HardwareRemoved -= OnHardwareChanged;
+            }
             try { _computer?.Close(); } catch (Exception ex) { App.Log("close error: " + ex.Message); }
             _computer = null;
             _cpu = _gpu = null;
+            _gpus = Array.Empty<IHardware>();
+            _devices = null;
+            _requestedGpu = null;
             CpuVendor = GpuVendor = CpuName = GpuName = MemType = "";
         }
     }

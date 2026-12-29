@@ -24,9 +24,7 @@ namespace StatsOSD
                 save();
             };
 
-            Slider.Value = initialPercent;
-            _initializing = false;
-            UpdateText();
+            SyncValue(initialPercent);
 
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) Close(); };
             Closed += (s, e) =>
@@ -35,6 +33,15 @@ namespace StatsOSD
                 _saveTimer.Stop();
                 save();
             };
+        }
+
+        internal void SyncValue(int percent)
+        {
+            if (!_initializing && (int)Math.Round(Slider.Value) == percent) return;
+            _initializing = true;
+            Slider.Value = percent;
+            _initializing = false;
+            UpdateText();
         }
 
         private void OnValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
